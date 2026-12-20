@@ -23,6 +23,16 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _connect_group(request: Request) -> str:
+    value = request.query_params.get("connect_group", "")
+    return value if value.isascii() and value.isdigit() and 0 < len(value) <= 12 and int(value) else ""
+
+
+def _group_query(request: Request) -> str:
+    gid = _connect_group(request)
+    return f"?connect_group={gid}" if gid else ""
+
+
 def _require_auth(request: Request):
     """Returns RedirectResponse to login if not authenticated, else None."""
     if not is_authenticated(request):
@@ -299,7 +309,7 @@ function ajaxSubmit(form) {{
 @router.get("/dashboard/login")
 async def login_page(request: Request):
     if is_authenticated(request):
-        return RedirectResponse("/dashboard", status_code=303)
+        return RedirectResponse("/dashboard" + _group_query(request), status_code=303)
 
     error = request.query_params.get("error", "")
     error_messages = {
@@ -318,7 +328,7 @@ async def login_page(request: Request):
         </div>
         {error_html}
         <div class="card">
-            <form method="POST" action="/dashboard/login">
+            <form method="POST" action="/dashboard/login{_group_query(request)}">
                 <input type="hidden" name="_csrf" value="{get_csrf_token(request)}">
                 <div class="form-group" style="margin-bottom:16px;">
                     <label style="display:block;font-weight:600;margin-bottom:6px;">Пароль</label>
@@ -338,21 +348,23 @@ async def login_page(request: Request):
 
 @router.post("/dashboard/login")
 async def login_submit(request: Request):
+    query = _group_query(request)
+    retry = "/dashboard/login" + (query + "&" if query else "?") + "error="
     if login_retry_after(request):
-        return RedirectResponse("/dashboard/login?error=locked", status_code=303)
+        return RedirectResponse(retry + "locked", status_code=303)
     if not await verify_csrf_token(request):
-        return RedirectResponse("/dashboard/login?error=csrf", status_code=303)
+        return RedirectResponse(retry + "csrf", status_code=303)
     form = await request.form()
     password = str(form.get("password", ""))
 
     if get_dashboard_password() and hmac.compare_digest(password.encode(), get_dashboard_password().encode()):
         record_login_success(request)
-        response = RedirectResponse("/dashboard", status_code=303)
+        response = RedirectResponse("/dashboard" + query, status_code=303)
         set_auth_cookie(response)
         return response
 
     record_login_failure(request)
-    return RedirectResponse("/dashboard/login?error=1", status_code=303)
+    return RedirectResponse(retry + "1", status_code=303)
 
 
 @router.get("/dashboard/logout")
@@ -376,7 +388,7 @@ async def dashboard_home(request: Request):
     groups = await get_all_active_groups()
 
     if not groups:
-        content = """
+        content = f"""
         <div class="header">
             <h1>VKAdmin</h1>
             <p>AI-администратор для групп ВКонтакте</p>
@@ -388,7 +400,7 @@ async def dashboard_home(request: Request):
                   onsubmit="location.href='/api/vk/oauth?group_ids='+encodeURIComponent(this.group_ids.value.trim());return false;">
                 <div class="form-group">
                     <label>ID, короткое имя или ссылка</label>
-                    <input type="text" name="group_ids" placeholder="236517033 или vk.com/plgames" required>
+                    <input type="text" name="group_ids" value="{_connect_group(request)}" placeholder="236517033 или vk.com/plgames" required>
                 </div>
                 <button type="submit" class="btn">Подключить</button>
             </form>
@@ -446,7 +458,7 @@ async def dashboard_home(request: Request):
               onsubmit="location.href='/api/vk/oauth?group_ids='+encodeURIComponent(this.group_ids.value.trim());return false;">
             <div class="form-group">
                 <label>ID, короткое имя или ссылка</label>
-                <input type="text" name="group_ids" placeholder="236517033 или vk.com/plgames" required>
+                <input type="text" name="group_ids" value="{_connect_group(request)}" placeholder="236517033 или vk.com/plgames" required>
             </div>
             <button type="submit" class="btn btn-outline btn-sm">Подключить</button>
         </form>

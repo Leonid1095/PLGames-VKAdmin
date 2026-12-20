@@ -31,3 +31,17 @@ async def test_first_login_from_fresh_browser_succeeds():
     assert r.status_code == 303
     assert "error" not in r.headers["location"]
     assert COOKIE_NAME in r.cookies
+
+
+async def test_group_link_preserves_target_after_login(db):
+    async with _client() as c:
+        page = await c.get("/dashboard/login?connect_group=12345")
+        action = re.search(r'<form method="POST" action="([^"]+)"', page.text).group(1)
+        data = {"_csrf": c.cookies["vkadmin_csrf"], "password": "test-password"}
+        r = await c.post(action, data=data, follow_redirects=True)
+        assert r.url.path == "/dashboard"
+        assert 'name="group_ids" value="12345"' in r.text
+        other = await c.get("/dashboard/login?connect_group=456", follow_redirects=True)
+        assert 'name="group_ids" value="456"' in other.text
+        bad = await c.get("/dashboard/login?connect_group=https://invalid.example")
+        assert bad.headers["location"] == "/dashboard"
