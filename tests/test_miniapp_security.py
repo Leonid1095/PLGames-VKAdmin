@@ -28,14 +28,14 @@ async def test_settings_endpoint_rejects_internal_keys(db):
 
     async with _client() as c:
         r = await c.post(
-            f"/miniapp/group/{GID}/settings?token={token}",
+            f"/miniapp/group/{GID}/settings",
             data={"key": "_last_newsletter_at", "value": ""},
-            headers={"X-Requested-With": "XMLHttpRequest"},
+            headers={"Authorization": "Bearer " + token, "X-Requested-With": "XMLHttpRequest"},
         )
         ok = await c.post(
-            f"/miniapp/group/{GID}/settings?token={token}",
+            f"/miniapp/group/{GID}/settings",
             data={"key": "moderation_level", "value": "4"},
-            headers={"X-Requested-With": "XMLHttpRequest"},
+            headers={"Authorization": "Bearer " + token, "X-Requested-With": "XMLHttpRequest"},
         )
 
     assert r.status_code == 400
@@ -51,7 +51,7 @@ async def test_group_page_escapes_source_and_task_types(db):
     token = create_miniapp_token(ADMIN, GID)
 
     async with _client() as c:
-        html = (await c.get(f"/miniapp/group/{GID}?token={token}")).text
+        html = (await c.get(f"/miniapp/group/{GID}", headers={"Authorization": "Bearer " + token})).text
 
     assert "<img src=x onerror" not in html
     assert "<script>x</script>" not in html

@@ -1,6 +1,7 @@
 """VK Mini App — admin panel inside VK iframe."""
 
-import json
+from core.operations import reserve, finish, parse_future, digest
+from core.text_guard import is_delivery_error, is_publishable
 import logging
 import time
 from html import escape
@@ -14,14 +15,12 @@ from database.service import (
     get_content_sources, add_content_source, delete_content_source,
     get_content_tasks, create_content_task, delete_content_task,
 )
-from web.dashboard.routes import SETTINGS_SCHEMA
+from web.dashboard.routes import SETTINGS_SCHEMA, valid_setting
 
-# Что админ группы вправе менять через Mini App: ключи из формы настроек +
-# флаг виджета. Служебные (_last_newsletter_at — суточный лимит рассылки,
+# Что админ группы вправе менять через Mini App: ключи из формы настроек.
+# Служебные (_last_newsletter_at — суточный лимит рассылки,
 # daily_msg_limit, active_model, telegram_* …) отсюда не пишутся.
-MINIAPP_SETTING_KEYS = frozenset(
-    s["key"] for section in SETTINGS_SCHEMA for s in section["settings"]
-) | {"widget_enabled"}
+MINIAPP_SETTING_KEYS = frozenset(s["key"] for section in SETTINGS_SCHEMA for s in section["settings"])
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -30,14 +29,13 @@ router = APIRouter()
 # ─── Auth helper ──────────────────────────────────────────────────────────────
 
 def _get_auth(request: Request) -> dict | None:
-    """Verify Mini App token from query param or form field."""
-    token = (
-        request.query_params.get("token", "")
-        or request.query_params.get("t", "")
-    )
-    if not token:
+    bearer = request.headers.get("authorization", "")
+    if bearer.startswith("Bearer "):
+        return verify_miniapp_token(bearer[7:])
+    if request.method != "GET" and request.headers.get("origin") != settings.BASE_URL.rstrip("/"):
         return None
-    return verify_miniapp_token(token)
+    token = request.cookies.get("vkmini")
+    return verify_miniapp_token(token) if token else None
 
 
 def _error_page(msg: str) -> HTMLResponse:
@@ -54,12 +52,12 @@ def _error_page(msg: str) -> HTMLResponse:
             <p style="color:#d32f2f;font-size:0.95rem;">{msg}</p>
             {reopen}
         </div>
-    """, ""), status_code=403)
+    """), status_code=403)
 
 
 # ─── HTML template ────────────────────────────────────────────────────────────
 
-def _miniapp_html(title: str, content: str, token: str, body_class: str = "") -> str:
+def _miniapp_html(title: str, content: str, body_class: str = "") -> str:
     return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title}</title>
@@ -242,7 +240,7 @@ function ajaxSubmit(form) {{
         body: data,
         headers: {{'X-Requested-With': 'XMLHttpRequest'}}
     }}).then(function(r) {{
-        if (r.ok) showToast();
+        if (r.ok && !r.redirected) showToast();
         else showToast('Ошибка');
     }}).catch(function() {{ showToast('Ошибка сети'); }});
     return false;
@@ -252,16 +250,16 @@ function ajaxSubmit(form) {{
 <body class="{body_class}"><div id="toast" class="toast"></div>{content}</body></html>"""
 
 
-def _bottom_nav(active: str, token: str, group_id: int = 0, is_admin: bool = False) -> str:
+def _bottom_nav(active: str, group_id: int = 0, is_admin: bool = False) -> str:
     """Render bottom navigation bar."""
-    gid_param = f"&gid={group_id}" if group_id else ""
+    gid_param = f"?gid={group_id}" if group_id else ""
     items = [
-        ("profile", "👤", "Профиль", f"/miniapp/profile?token={token}{gid_param}"),
-        ("leaderboard", "🏆", "Рейтинг", f"/miniapp/leaderboard?token={token}{gid_param}"),
-        ("shop", "🛒", "Магазин", f"/miniapp/shop?token={token}{gid_param}"),
+        ("profile", "👤", "Профиль", f"/miniapp/profile{gid_param}"),
+        ("leaderboard", "🏆", "Рейтинг", f"/miniapp/leaderboard{gid_param}"),
+        ("shop", "🛒", "Магазин", f"/miniapp/shop{gid_param}"),
     ]
     if is_admin and group_id:
-        items.append(("settings", "⚙️", "Настройки", f"/miniapp/group/{group_id}?token={token}"))
+        items.append(("settings", "⚙️", "Настройки", f"/miniapp/group/{group_id}"))
 
     nav = ""
     for key, icon, label, href in items:
@@ -280,7 +278,6 @@ async def miniapp_profile(request: Request):
     if not auth:
         return _error_page("Сессия истекла. Откройте приложение заново.")
 
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     vk_user_id = auth["uid"]
     # Группа из подписанного токена важнее ?gid= (иначе чужие лидерборды/профили).
     group_id = int(auth.get("gid") or request.query_params.get("gid", 0))
@@ -292,7 +289,8 @@ async def miniapp_profile(request: Request):
     if not group:
         return _error_page("Группа не найдена")
 
-    from database.service import get_user_stats, get_top_users
+    from database.service import get_user_stats
+
     stats = await get_user_stats(group_id, vk_user_id)
 
     # Calculate level progress
@@ -303,16 +301,15 @@ async def miniapp_profile(request: Request):
     progress_pct = min(100, int(xp_in_level / xp_needed * 100)) if xp_needed > 0 else 0
 
     # Find user's rank
-    top = await get_top_users(group_id, order_by="xp", limit=100)
-    rank = next((i for i, u in enumerate(top, 1) if u.vk_id == vk_user_id), "—")
+    from database.service import profile_details
+
+    rank, requests_left = await profile_details(stats)
 
     # VIP status
     vip_html = ""
     if stats.is_vip:
         expires = stats.vip_expires.strftime("%d.%m.%Y") if stats.vip_expires else "Навсегда"
         vip_html = f'<div style="background:#7c4dff;color:white;padding:8px 14px;border-radius:8px;font-size:0.85rem;margin-bottom:10px;">⭐ VIP до {expires}</div>'
-
-    requests_left = "∞" if stats.is_vip else max(0, 10 - stats.daily_requests)
 
     # Achievements
     badges = []
@@ -347,7 +344,7 @@ async def miniapp_profile(request: Request):
         badges_html = f'<div class="card"><div class="card-title" style="font-size:0.9rem;">🎖 Достижения ({len(badges)})</div><div style="display:flex;flex-wrap:wrap;gap:6px;">{items}</div></div>'
 
     is_admin = group.admin_vk_id == vk_user_id
-    nav = _bottom_nav("profile", token, group_id, is_admin)
+    nav = _bottom_nav("profile", group_id, is_admin)
     group_name = escape(group.group_name or f"Группа {group_id}")
 
     content = f"""
@@ -376,7 +373,7 @@ async def miniapp_profile(request: Request):
     <div class="stat-grid">
         <div class="stat-item">
             <div class="stat-value">{stats.messages_count}</div>
-            <div class="stat-label">Сообщений</div>
+            <div class="stat-label">Комментариев с XP</div>
         </div>
         <div class="stat-item">
             <div class="stat-value">{stats.reputation}</div>
@@ -388,7 +385,7 @@ async def miniapp_profile(request: Request):
         </div>
         <div class="stat-item">
             <div class="stat-value">{requests_left}</div>
-            <div class="stat-label">ИИ-запросов</div>
+            <div class="stat-label">Осталось запросов</div>
         </div>
     </div>
 
@@ -397,15 +394,15 @@ async def miniapp_profile(request: Request):
     <div class="card">
         <div class="card-title" style="font-size:0.9rem;">📊 Как получить XP</div>
         <div style="font-size:0.82rem;color:#666;line-height:1.8;">
-            💬 Сообщения боту — 1-5 XP<br>
-            👍 Лайки постов — 2 XP<br>
-            🔁 Репосты — 5 XP<br>
+            💬 Комментарии на стене — 1-5 XP<br>
+            👍 Лайки постов — {escape(await get_setting(group_id, "xp_per_like", "2"))} XP<br>
+            🔁 Репосты — {escape(await get_setting(group_id, "xp_per_repost", "5"))} XP<br>
             Предупреждений: {stats.warnings}/3
         </div>
     </div>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Профиль", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Профиль", content, body_class="has-nav"))
 
 
 @router.get("/miniapp/leaderboard")
@@ -415,7 +412,6 @@ async def miniapp_leaderboard(request: Request):
     if not auth:
         return _error_page("Сессия истекла.")
 
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     vk_user_id = auth["uid"]
     # Группа из подписанного токена важнее ?gid= (иначе чужие лидерборды/профили).
     group_id = int(auth.get("gid") or request.query_params.get("gid", 0))
@@ -454,7 +450,7 @@ async def miniapp_leaderboard(request: Request):
     tabs_html = ""
     for key, label in sort_labels.items():
         cls = "filter-tab active" if key == sort_by else "filter-tab"
-        tabs_html += f'<a href="/miniapp/leaderboard?token={token}&gid={group_id}&sort={key}" class="{cls}">{label}</a>'
+        tabs_html += f'<a href="/miniapp/leaderboard?gid={group_id}&sort={key}" class="{cls}">{label}</a>'
 
     # Rows
     rows_html = ""
@@ -479,7 +475,7 @@ async def miniapp_leaderboard(request: Request):
             """
 
     is_admin = group.admin_vk_id == vk_user_id
-    nav = _bottom_nav("leaderboard", token, group_id, is_admin)
+    nav = _bottom_nav("leaderboard", group_id, is_admin)
 
     content = f"""
     <div class="card" style="padding-bottom:4px;">
@@ -491,7 +487,7 @@ async def miniapp_leaderboard(request: Request):
     </div>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Рейтинг", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Рейтинг", content, body_class="has-nav"))
 
 
 @router.get("/miniapp/shop")
@@ -501,7 +497,6 @@ async def miniapp_shop(request: Request):
     if not auth:
         return _error_page("Сессия истекла.")
 
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     vk_user_id = auth["uid"]
     # Группа из подписанного токена важнее ?gid= (иначе чужие лидерборды/профили).
     group_id = int(auth.get("gid") or request.query_params.get("gid", 0))
@@ -528,65 +523,9 @@ async def miniapp_shop(request: Request):
         expires = stats.vip_expires.strftime("%d.%m.%Y") if stats.vip_expires else "Навсегда"
         vip_status = f'<div style="background:#e8f5e9;color:#2e7d32;padding:10px 14px;border-radius:8px;font-size:0.85rem;margin-bottom:10px;">✓ У вас VIP до {expires}</div>'
 
-    is_admin = group.admin_vk_id == vk_user_id
-    nav = _bottom_nav("shop", token, group_id, is_admin)
-
-    content = f"""
-    {balance_html}
-    {vip_status}
-
-    <div class="shop-card">
-        <h3>⭐ VIP-статус</h3>
-        <p>Безлимитные ИИ-запросы, премиум-модели, приоритетная поддержка</p>
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div class="price">150 ₽/мес</div>
-            <button class="shop-btn" onclick="buyVip()">Купить VIP</button>
-        </div>
-    </div>
-
-    <div class="shop-card coins">
-        <h3>💰 1000 коинов</h3>
-        <p>Внутренняя валюта — для будущих возможностей и бонусов</p>
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-            <div class="price">100 ₽</div>
-            <button class="shop-btn" onclick="buyCoins()">Купить коины</button>
-        </div>
-    </div>
-
-    <div class="card" style="text-align:center;">
-        <p style="font-size:0.82rem;color:#888;">
-            Для оплаты напишите администратору группы.<br>
-            Скоро здесь появится автоматическая оплата через VK Pay!
-        </p>
-    </div>
-
-    <script>
-    function buyVip() {{
-        vkBridge.send('VKWebAppOpenPayForm', {{
-            app_id: {group_id},
-            action: 'pay-to-group',
-            params: {{group_id: {group_id}, amount: 150, description: 'VIP-статус 1 месяц'}}
-        }}).then(function(r) {{ showToast('Спасибо за покупку!'); }})
-        .catch(function(e) {{
-            if (e && e.error_data && e.error_data.error_code !== 4)
-                showToast('Напишите администратору для оплаты');
-        }});
-    }}
-    function buyCoins() {{
-        vkBridge.send('VKWebAppOpenPayForm', {{
-            app_id: {group_id},
-            action: 'pay-to-group',
-            params: {{group_id: {group_id}, amount: 100, description: '1000 коинов'}}
-        }}).then(function(r) {{ showToast('Спасибо за покупку!'); }})
-        .catch(function(e) {{
-            if (e && e.error_data && e.error_data.error_code !== 4)
-                showToast('Напишите администратору для оплаты');
-        }});
-    }}
-    </script>
-    {nav}
-    """
-    return HTMLResponse(_miniapp_html("Магазин", content, token, body_class="has-nav"))
+    nav = _bottom_nav("shop", group_id, group.admin_vk_id == vk_user_id)
+    content = f'{balance_html}{vip_status}<div class="card">Покупки временно недоступны.</div>{nav}'
+    return HTMLResponse(_miniapp_html("Магазин", content, body_class="has-nav"))
 
 
 # ─── Admin pages ─────────────────────────────────────────────────────────────
@@ -606,7 +545,6 @@ def _admin_check(auth: dict | None, group) -> str | None:
 async def miniapp_analytics(request: Request):
     """Analytics dashboard for admins."""
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
 
     group = await get_group(group_id) if group_id else None
@@ -655,10 +593,10 @@ async def miniapp_analytics(request: Request):
     for i, u in enumerate(top, 1):
         top_html += f'<div style="display:flex;justify-content:space-between;padding:4px 0;font-size:0.85rem;"><span>{i}. id{u.vk_id}</span><span style="color:#2688EB;font-weight:600;">{u.xp} XP</span></div>'
 
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     content = f"""
-    <a href="/miniapp/group/{group_id}?token={token}" class="back">← Настройки</a>
+    <a href="/miniapp/group/{group_id}" class="back">← Настройки</a>
     <div class="card" style="background:linear-gradient(135deg,#1976d2,#0d47a1);color:white;">
         <div class="card-title" style="color:white;">📊 Аналитика</div>
         <p style="opacity:0.85;font-size:0.8rem;">Последние {len(posts)} постов</p>
@@ -708,18 +646,17 @@ async def miniapp_analytics(request: Request):
             <span style="font-size:0.9rem;">📝 Предложений на модерации</span>
             <span style="font-size:1.2rem;font-weight:700;">{len(pending)}</span>
         </div>
-        {'<a href="/miniapp/admin/suggestions?token=' + token + '&gid=' + str(group_id) + '" class="btn btn-sm" style="margin-top:8px;display:block;text-align:center;">Открыть предложку</a>' if pending else ''}
+        {'<a href="/miniapp/admin/suggestions?gid=' + str(group_id) + '" class="btn btn-sm" style="margin-top:8px;display:block;text-align:center;">Открыть предложку</a>' if pending else ""}
     </div>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Аналитика", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Аналитика", content, body_class="has-nav"))
 
 
 @router.get("/miniapp/admin/create-post")
 async def miniapp_create_post_page(request: Request):
     """Create post page — AI generation or manual text."""
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
 
     group = await get_group(group_id) if group_id else None
@@ -727,10 +664,10 @@ async def miniapp_create_post_page(request: Request):
     if err:
         return _error_page(err)
 
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     content = f"""
-    <a href="/miniapp/group/{group_id}?token={token}" class="back">← Настройки</a>
+    <a href="/miniapp/group/{group_id}" class="back">← Настройки</a>
     <div class="card">
         <div class="card-title">✏️ Создать пост</div>
 
@@ -750,7 +687,7 @@ async def miniapp_create_post_page(request: Request):
 
         <div id="mode-manual" class="tab-content">
             <label style="font-size:0.85rem;font-weight:500;">Текст поста</label>
-            <textarea id="manual-text" rows="6" placeholder="Напишите текст поста..."></textarea>
+            <textarea id="manual-text" maxlength="4000" oninput="showPreview(this.value)" rows="6" placeholder="Напишите текст поста..."></textarea>
         </div>
 
         <div id="mode-url" class="tab-content">
@@ -783,6 +720,8 @@ async def miniapp_create_post_page(request: Request):
 
     function showPostMode(mode) {{
         currentMode = mode;
+        showPreview(mode === 'manual' ? document.getElementById('manual-text').value : '');
+        document.getElementById('schedule-row').style.display = 'none';
         document.querySelectorAll('#mode-ai,#mode-manual,#mode-url').forEach(function(el){{ el.classList.remove('active'); }});
         document.getElementById('mode-' + mode).classList.add('active');
         document.querySelectorAll('.filter-tab').forEach(function(el){{ el.classList.remove('active'); }});
@@ -793,20 +732,25 @@ async def miniapp_create_post_page(request: Request):
     function showPreview(text) {{
         currentText = text;
         document.getElementById('preview-text').textContent = text;
-        document.getElementById('preview-card').style.display = 'block';
-        document.getElementById('preview-card').scrollIntoView({{behavior:'smooth'}});
+        document.getElementById('preview-card').style.display = text.trim() ? 'block' : 'none';
+        if(text && currentMode !== 'manual') document.getElementById('preview-card').scrollIntoView({{behavior:'smooth'}});
     }}
 
+    const commands = new Map();
+    function command(key) {{
+        if (!commands.has(key)) commands.set(key,crypto.randomUUID());
+        return commands.get(key);
+    }}
     function generatePost() {{
         var topic = document.getElementById('ai-topic').value;
         var btn = document.getElementById('btn-generate');
         btn.disabled = true; btn.textContent = 'Генерация...';
         setStatus('ИИ пишет пост...');
-        fetch('/miniapp/admin/api/generate?token={token}&gid={group_id}&topic=' + encodeURIComponent(topic))
+        fetch('/miniapp/admin/api/generate?gid={group_id}', {{method:'POST',body:JSON.stringify({{topic}})}})
             .then(function(r){{ return r.json(); }})
             .then(function(data) {{
                 btn.disabled = false; btn.textContent = 'Сгенерировать';
-                if (data.text) {{ showPreview(data.text); setStatus(''); }}
+                if (data.text) {{ if(currentMode==='ai') showPreview(data.text); setStatus(''); }}
                 else {{ setStatus('Ошибка: ' + (data.error || 'не удалось')); }}
             }}).catch(function(){{ btn.disabled=false; btn.textContent='Сгенерировать'; setStatus('Ошибка сети'); }});
     }}
@@ -818,11 +762,11 @@ async def miniapp_create_post_page(request: Request):
         var btn = document.getElementById('btn-from-url');
         btn.disabled = true; btn.textContent = 'Генерация...';
         setStatus('ИИ пишет статью...');
-        fetch('/miniapp/admin/api/generate-from-url?token={token}&gid={group_id}&url=' + encodeURIComponent(url) + '&instruction=' + encodeURIComponent(instr))
+        fetch('/miniapp/admin/api/generate-from-url?gid={group_id}', {{method:'POST',body:JSON.stringify({{url,instruction:instr}})}})
             .then(function(r){{ return r.json(); }})
             .then(function(data) {{
                 btn.disabled = false; btn.textContent = 'Написать статью';
-                if (data.text) {{ showPreview(data.text); setStatus(''); }}
+                if (data.text) {{ if(currentMode==='url') showPreview(data.text); setStatus(''); }}
                 else {{ setStatus('Ошибка: ' + (data.error || 'не удалось')); }}
             }}).catch(function(){{ btn.disabled=false; btn.textContent='Написать статью'; setStatus('Ошибка сети'); }});
     }}
@@ -832,9 +776,9 @@ async def miniapp_create_post_page(request: Request):
         if (!text) {{ setStatus('Нет текста'); return; }}
         var btn = document.getElementById('btn-publish');
         btn.disabled = true; btn.textContent = 'Публикация...';
-        fetch('/miniapp/admin/api/publish?token={token}&gid={group_id}', {{
+        fetch('/miniapp/admin/api/publish?gid={group_id}', {{
             method:'POST', headers:{{'Content-Type':'application/json'}},
-            body: JSON.stringify({{text: text}})
+            body: JSON.stringify({{text,request_id:command('post'+text)}})
         }}).then(function(r){{ return r.json(); }})
         .then(function(data) {{
             btn.disabled=false; btn.textContent='Опубликовать';
@@ -851,9 +795,9 @@ async def miniapp_create_post_page(request: Request):
         var text = currentMode === 'manual' ? document.getElementById('manual-text').value : currentText;
         var dt = document.getElementById('schedule-time').value;
         if (!text || !dt) {{ setStatus('Введите текст и время'); return; }}
-        fetch('/miniapp/admin/api/schedule?token={token}&gid={group_id}', {{
+        fetch('/miniapp/admin/api/schedule?gid={group_id}', {{
             method:'POST', headers:{{'Content-Type':'application/json'}},
-            body: JSON.stringify({{text: text, scheduled_at: dt}})
+            body: JSON.stringify({{text, scheduled_at: new Date(dt).toISOString(), request_id:command('plan'+dt+text)}})
         }}).then(function(r){{ return r.json(); }})
         .then(function(data) {{
             if (data.ok) {{ showToast('Запланировано!'); setStatus('Пост запланирован на ' + dt); }}
@@ -863,14 +807,13 @@ async def miniapp_create_post_page(request: Request):
     </script>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Создать пост", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Создать пост", content, body_class="has-nav"))
 
 
 @router.get("/miniapp/admin/suggestions")
 async def miniapp_suggestions(request: Request):
     """Suggestions review page."""
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
 
     group = await get_group(group_id) if group_id else None
@@ -881,7 +824,7 @@ async def miniapp_suggestions(request: Request):
     from database.service import get_pending_suggestions
 
     pending = await get_pending_suggestions(group_id, limit=50)
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     items_html = ""
     if not pending:
@@ -889,14 +832,15 @@ async def miniapp_suggestions(request: Request):
     else:
         for s in pending:
             date = s.created_at.strftime("%d.%m %H:%M") if s.created_at else ""
-            text_preview = escape(s.text[:200]) + ("..." if len(s.text) > 200 else "")
+            from handlers.suggestions import preview
+            text_preview=escape(preview(s))
             items_html += f"""
             <div class="card" id="suggestion-{s.id}">
                 <div style="display:flex;justify-content:space-between;margin-bottom:6px;">
                     <span style="font-size:0.8rem;color:#888;">от id{s.from_vk_id} · {date}</span>
                     <span style="font-size:0.8rem;color:#2688EB;">#{s.id}</span>
                 </div>
-                <div style="font-size:0.88rem;line-height:1.5;margin-bottom:10px;white-space:pre-wrap;">{text_preview}</div>
+                <div style="font-size:0.88rem;line-height:1.5;margin-bottom:10px;white-space:pre-wrap;overflow-wrap:anywhere;">{text_preview}</div>
                 <div style="display:flex;gap:8px;">
                     <button class="btn btn-sm" style="flex:1;" onclick="reviewSuggestion({s.id},'approve')">✓ Принять</button>
                     <button class="btn btn-sm btn-danger" style="flex:1;" onclick="reviewSuggestion({s.id},'reject')">✕ Отклонить</button>
@@ -905,7 +849,7 @@ async def miniapp_suggestions(request: Request):
             """
 
     content = f"""
-    <a href="/miniapp/group/{group_id}?token={token}" class="back">← Настройки</a>
+    <a href="/miniapp/group/{group_id}" class="back">← Настройки</a>
     <div class="card" style="background:linear-gradient(135deg,#ff9800,#f57c00);color:white;">
         <div class="card-title" style="color:white;">📝 Предложка</div>
         <p style="opacity:0.85;font-size:0.8rem;">{len(pending)} на модерации</p>
@@ -914,7 +858,7 @@ async def miniapp_suggestions(request: Request):
 
     <script>
     function reviewSuggestion(id, action) {{
-        fetch('/miniapp/admin/api/review-suggestion?token={token}&gid={group_id}', {{
+        fetch('/miniapp/admin/api/review-suggestion?gid={group_id}', {{
             method:'POST', headers:{{'Content-Type':'application/json'}},
             body: JSON.stringify({{suggestion_id: id, action: action}})
         }}).then(function(r){{ return r.json(); }})
@@ -928,12 +872,12 @@ async def miniapp_suggestions(request: Request):
     </script>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Предложка", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Предложка", content, body_class="has-nav"))
 
 
 # ─── Admin API endpoints ──────────────────────────────────────────────────────
 
-@router.get("/miniapp/admin/api/generate")
+@router.post("/miniapp/admin/api/generate")
 async def api_generate_post(request: Request):
     """Generate a post via AI."""
     auth = _get_auth(request)
@@ -943,16 +887,18 @@ async def api_generate_post(request: Request):
     if err:
         return JSONResponse({"error": err}, status_code=403)
 
-    topic = request.query_params.get("topic", "")
+    topic = (await request.json()).get("topic", "")
     from core.ai_brain import generate_post
     try:
         text = await generate_post(group_id=group_id, topic=topic)
+        if not is_publishable(text):
+            return JSONResponse({"error": "Не удалось подготовить текст"}, 422)
         return JSONResponse({"text": text})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
 
-@router.get("/miniapp/admin/api/generate-from-url")
+@router.post("/miniapp/admin/api/generate-from-url")
 async def api_generate_from_url(request: Request):
     """Generate article from URL."""
     auth = _get_auth(request)
@@ -962,14 +908,16 @@ async def api_generate_from_url(request: Request):
     if err:
         return JSONResponse({"error": err}, status_code=403)
 
-    url = request.query_params.get("url", "")
-    instruction = request.query_params.get("instruction", "")
+    data = await request.json()
+    url, instruction = data.get("url", ""), data.get("instruction", "")
     if not url:
         return JSONResponse({"error": "URL не указан"}, status_code=400)
 
     from core.content_writer import write_from_url
     try:
         text = await write_from_url(group_id=group_id, url=url, instruction=instruction)
+        if not is_publishable(text):
+            return JSONResponse({"error": "Не удалось подготовить текст"}, 422)
         return JSONResponse({"text": text})
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
@@ -987,49 +935,89 @@ async def api_publish_post(request: Request):
 
     data = await request.json()
     text = data.get("text", "").strip()
-    if not text:
-        return JSONResponse({"error": "Пустой текст"}, status_code=400)
-
+    if is_delivery_error(text) or len(text) > 4000:
+        return JSONResponse({"error": "Проверьте текст"}, 400)
     from core.crypto import decrypt_token
     from core.telegram import send_to_telegram
     from vkbottle import API
 
+    key = digest(["post", group_id, auth["uid"], data.get("request_id") or text])
     try:
-        token = decrypt_token(group.access_token)
-        api = API(token=token)
-        result = await api.wall.post(owner_id=-group_id, message=text)
-        vk_post_id = result.post_id if result else 0
-        await send_to_telegram(group_id, text, vk_post_id)
-        return JSONResponse({"ok": True, "vk_post_id": vk_post_id})
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        old = await reserve(key, group_id, {"text": text})
+        if old:
+            return JSONResponse(old)
+        api = API(token=decrypt_token(group.access_token))
+        result = await api.wall.post(owner_id=-group_id, message=text, guid=key[:32])
+        if not result or not result.post_id:
+            raise RuntimeError
+        receipt = await finish(key, {"ok": True, "vk_post_id": result.post_id})
+    except Exception:
+        return JSONResponse({"error": "Публикация не подтверждена. Сверьте со стеной перед повтором."}, 409)
+    try:
+        await send_to_telegram(group_id, text, result.post_id)
+    except Exception:
+        logger.warning("Telegram cross-post failed for group %s", group_id)
+    return JSONResponse(receipt)
 
 
 @router.post("/miniapp/admin/api/schedule")
 async def api_schedule_post(request: Request):
-    """Schedule a post for later."""
+    from database.service import schedule_once
+
     auth = _get_auth(request)
     group_id = int(request.query_params.get("gid", 0))
-    group = await get_group(group_id) if group_id else None
-    err = _admin_check(auth, group)
-    if err:
-        return JSONResponse({"error": err}, status_code=403)
-
+    if err := _admin_check(auth, await get_group(group_id)):
+        return JSONResponse({"error": err}, 403)
     data = await request.json()
     text = data.get("text", "").strip()
-    scheduled_at_str = data.get("scheduled_at", "")
-    if not text or not scheduled_at_str:
-        return JSONResponse({"error": "Укажите текст и время"}, status_code=400)
-
-    from datetime import datetime, timezone
-    from database.service import create_scheduled_post
-
+    if is_delivery_error(text) or len(text) > 4000:
+        return JSONResponse({"error": "Проверьте текст"}, 400)
     try:
-        scheduled_at = datetime.fromisoformat(scheduled_at_str).replace(tzinfo=timezone.utc)
-        post = await create_scheduled_post(group_id, text, scheduled_at, source="manual")
-        return JSONResponse({"ok": True, "post_id": post.id})
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        when = parse_future(data.get("scheduled_at"))
+        payload = dict(text=text, at=when.isoformat())
+        key = digest(["plan", group_id, auth["uid"], data.get("request_id") or payload])
+        old = await reserve(key, group_id, payload)
+        return JSONResponse(old or await schedule_once(group_id, text, when, key))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, 400)
+
+
+@router.post("/miniapp/admin/api/plan/{post_id}")
+async def edit_plan(request: Request, post_id: int, gid: int):
+    from database.engine import async_session
+    from database.models import ScheduledPost
+    from sqlalchemy import update
+
+    if err := _admin_check(_get_auth(request), await get_group(gid)):
+        return JSONResponse({"error": err}, 403)
+    data = await request.json()
+    try:
+        values = {}
+        if data.get("cancel") is True:
+            values.update(status="cancelled", content_hash=None)
+        else:
+            if "at" in data:
+                values["scheduled_at"] = parse_future(data["at"])
+            if "text" in data:
+                text = data["text"]
+                if not isinstance(text, str) or is_delivery_error(text) or len(text) > 4000:
+                    raise ValueError("Проверьте текст поста")
+                values["text"] = text
+            if not values:
+                raise ValueError("Укажите текст или время")
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, 400)
+    async with async_session.begin() as s:
+        changed = await s.execute(
+            update(ScheduledPost)
+            .where(
+                ScheduledPost.id == post_id, ScheduledPost.group_id == gid, ScheduledPost.status == "pending"
+            )
+            .values(**values)
+        )
+        if not changed.rowcount:
+            return JSONResponse({"error": "Пост уже недоступен для изменения"}, 409)
+    return JSONResponse({"ok": True})
 
 
 @router.post("/miniapp/admin/api/review-suggestion")
@@ -1046,50 +1034,17 @@ async def api_review_suggestion(request: Request):
     suggestion_id = data.get("suggestion_id", 0)
     action = data.get("action", "")
 
-    from database.service import get_suggestion, review_suggestion
+    from handlers.suggestions import review
+    from web.vk_callback import _build_context
 
-    suggestion = await get_suggestion(suggestion_id)
-    if not suggestion or suggestion.group_id != group_id:
-        return JSONResponse({"error": "Не найдено"}, status_code=404)
+    result = await review(await _build_context(group_id), suggestion_id, action)
+    return JSONResponse(result, 200 if result.get("ok") else 409)
 
-    if action == "approve":
-        from core.crypto import decrypt_token
-        from core.telegram import send_to_telegram
-        from database.service import claim_suggestion, release_suggestion
-        import vkbottle
-
-        # Атомарный захват: двойной клик не публикует предложение дважды.
-        if not await claim_suggestion(suggestion_id, group_id):
-            return JSONResponse({"error": "Уже обработано"}, status_code=409)
-        try:
-            api = vkbottle.API(token=decrypt_token(group.access_token))
-            result = await api.wall.post(owner_id=-group_id, message=suggestion.text)
-        except Exception as e:
-            await release_suggestion(suggestion_id, group_id)
-            return JSONResponse({"error": str(e)}, status_code=500)
-        vk_post_id = result.post_id if result else 0
-        await review_suggestion(suggestion_id, group_id, "published", auth["uid"])
-        try:
-            await send_to_telegram(group_id, suggestion.text, vk_post_id)
-        except Exception as e:
-            logger.warning(f"Telegram cross-post of suggestion #{suggestion_id} failed: {e}")
-        return JSONResponse({"ok": True, "vk_post_id": vk_post_id})
-    elif action == "reject":
-        if suggestion.status != "pending":
-            return JSONResponse({"error": "Уже обработано"}, status_code=409)
-        await review_suggestion(suggestion_id, group_id, "rejected", auth["uid"])
-        return JSONResponse({"ok": True})
-    else:
-        return JSONResponse({"error": "Неизвестное действие"}, status_code=400)
-
-
-# ─── Content calendar ─────────────────────────────────────────────────────────
 
 @router.get("/miniapp/admin/calendar")
 async def miniapp_calendar(request: Request):
     """Content calendar — scheduled posts view."""
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
 
     group = await get_group(group_id) if group_id else None
@@ -1100,36 +1055,70 @@ async def miniapp_calendar(request: Request):
     from datetime import datetime, timezone, timedelta
     from database.service import get_content_plan
 
-    # Get posts for today and next 7 days
-    now = datetime.now(timezone.utc)
+    # Calendar boundaries are UTC. Each time also shows the local date and hour.
+    try:
+        week = int(request.query_params.get("week", "0"))
+        if abs(week) > 5200:
+            raise ValueError
+    except ValueError:
+        return _error_page("Проверьте номер недели")
+    now = datetime.now(timezone.utc) + timedelta(weeks=week)
     days_html = ""
 
     for day_offset in range(7):
         day = now + timedelta(days=day_offset)
         posts = await get_content_plan(group_id, day)
 
-        day_label = "Сегодня" if day_offset == 0 else ("Завтра" if day_offset == 1 else day.strftime("%d.%m %a"))
+        day_label = (
+            "Сегодня" if day_offset == 0 else ("Завтра" if day_offset == 1 else day.strftime("%d.%m %a"))
+        )
+        if week:
+            day_label = day.strftime("%d.%m.%Y")
         posts_count = len(posts)
 
         posts_items = ""
         if posts:
             for p in posts:
-                time_str = p.scheduled_at.strftime("%H:%M") if p.scheduled_at else "—"
-                status_cls = {"pending": "🕐", "published": "✅", "failed": "❌"}.get(p.status, "")
-                source_label = {"manual": "вручную", "ai": "ИИ", "parsed": "парсинг", "suggested": "предложка"}.get(p.source.split(":")[0] if p.source else "", p.source or "")
+                time_str = f'<time datetime="{p.scheduled_at.isoformat()}Z">{p.scheduled_at:%H:%M} UTC</time>'
+                status_cls = {
+                    "pending": "🕐",
+                    "published": "✅",
+                    "failed": "❌",
+                    "cancelled": "Отменён",
+                    "uncertain": "Сверить с VK",
+                    "publishing": "Отправка",
+                }.get(p.status, "")
+                source_label = {
+                    "manual": "вручную",
+                    "ai": "ИИ",
+                    "parsed": "парсинг",
+                    "suggested": "предложка",
+                }.get(p.source.split(":")[0] if p.source else "", p.source or "")
                 source_label = escape(source_label)  # task:<имя из URL> — пользовательские данные
                 text_preview = escape(p.text[:80]) + ("..." if len(p.text) > 80 else "")
+                controls = (
+                    f"""<details><summary>Изменить пост</summary>
+                    <textarea id="plan{p.id}" maxlength="4000">{escape(p.text)}</textarea>
+                    <button class="btn btn-sm" onclick="editPlan({p.id},false,true)">Сохранить текст</button>
+                    <input id="dt{p.id}" type="datetime-local">
+                    <button class="btn btn-sm" onclick="editPlan({p.id},false)">Перенести</button>
+                    <button class="btn btn-sm" onclick="editPlan({p.id},true)">Отменить</button></details>"""
+                    if p.status == "pending"
+                    else ""
+                )
                 posts_items += f"""
                 <div style="padding:8px 0;border-bottom:1px solid #f0f0f0;">
                     <div style="display:flex;justify-content:space-between;align-items:center;">
                         <span style="font-weight:600;font-size:0.85rem;">{status_cls} {time_str}</span>
                         <span style="font-size:0.72rem;color:#888;background:#f5f5f5;padding:2px 6px;border-radius:4px;">{source_label}</span>
                     </div>
-                    <div style="font-size:0.8rem;color:#555;margin-top:3px;">{text_preview}</div>
+                    <div style="font-size:0.8rem;color:#555;margin-top:3px;">{text_preview}</div>{controls}
                 </div>
                 """
         else:
-            posts_items = '<div style="padding:12px;text-align:center;color:#bbb;font-size:0.82rem;">Нет постов</div>'
+            posts_items = (
+                '<div style="padding:12px;text-align:center;color:#bbb;font-size:0.82rem;">Нет постов</div>'
+            )
 
         dot_color = "#4caf50" if posts_count > 0 else "#e0e0e0"
         days_html += f"""
@@ -1145,39 +1134,70 @@ async def miniapp_calendar(request: Request):
         </div>
         """
 
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     content = f"""
-    <a href="/miniapp/group/{group_id}?token={token}" class="back">← Настройки</a>
+    <a href="/miniapp/group/{group_id}" class="back">← Настройки</a>
     <div class="card" style="background:linear-gradient(135deg,#7b1fa2,#4a148c);color:white;">
         <div class="card-title" style="color:white;">📅 Контент-план</div>
-        <p style="opacity:0.85;font-size:0.8rem;">Ближайшие 7 дней</p>
+        <p style="opacity:0.85;font-size:0.8rem;">7 дней по UTC. При переносе укажите местное время.</p>
     </div>
-    <a href="/miniapp/admin/create-post?token={token}&gid={group_id}" class="btn" style="display:block;text-align:center;margin-bottom:10px;">+ Создать пост</a>
+    <a href="/miniapp/admin/create-post?gid={group_id}" class="btn" style="display:block;text-align:center;margin-bottom:10px;">+ Создать пост</a>
+    <div class="card">
+        <a href="?gid={group_id}&week={week - 1}">← Неделя</a> ·
+        <a href="?gid={group_id}">Сегодня</a> ·
+        <a href="?gid={group_id}&week={week + 1}">Неделя →</a>
+    </div>
     {days_html}
+    <script>
+    for (const t of document.querySelectorAll('time')) {{
+        t.textContent += ' · ' + new Date(t.dateTime).toLocaleString();
+    }}
+    async function editPlan(id,cancel,editText=false) {{
+        const dt = document.getElementById('dt'+id).value;
+        if(!cancel && !editText && !dt) return showToast('Укажите местное время');
+        if(cancel && !confirm('Отменить публикацию?')) return;
+        const r = await fetch('/miniapp/admin/api/plan/'+id+'?gid={group_id}',{{
+          method:'POST',body:JSON.stringify(editText?{{text:document.getElementById('plan'+id).value}}:cancel?{{cancel}}:{{at:new Date(dt).toISOString()}})}});
+        if(r.ok) location.reload(); else showToast((await r.json()).error);
+    }}
+    </script>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Контент-план", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Контент-план", content, body_class="has-nav"))
 
 
 # ─── Newsletter ───────────────────────────────────────────────────────────────
 
 @router.get("/miniapp/admin/newsletter")
 async def miniapp_newsletter_page(request: Request):
-    """Newsletter form page."""
+    from database.engine import async_session
+    from database.models import Newsletter
+    from sqlalchemy import select
+
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
-    group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
-
-    group = await get_group(group_id) if group_id else None
-    err = _admin_check(auth, group)
-    if err:
+    group_id = int(request.query_params.get("gid", 0))
+    if err := _admin_check(auth, await get_group(group_id)):
         return _error_page(err)
-
-    nav = _bottom_nav("settings", token, group_id, True)
-
+    nav = _bottom_nav("settings", group_id, True)
+    async with async_session() as s:
+        nl = await s.scalar(
+            select(Newsletter).where(Newsletter.group_id == group_id).order_by(Newsletter.id.desc())
+        )
+    labels = {"sending": "Отправляется", "failed": "Сбой", "sent": "Завершена", "partial": "Частично"}
+    progress = ""
+    if nl:
+        status = (
+            nl.status
+            if nl.status != "sent" or nl.sent_count == nl.total_recipients
+            else "partial"
+            if nl.sent_count
+            else "failed"
+        )
+        progress = f'<div class="card">#{nl.id} · {labels.get(status, "Проверьте")} · Доставлено {nl.sent_count} из {nl.total_recipients}</div>'
     content = f"""
-    <a href="/miniapp/group/{group_id}?token={token}" class="back">← Настройки</a>
+    <a href="/miniapp/group/{group_id}" class="back">← Настройки</a>
+    {progress}
     <div class="card" style="background:linear-gradient(135deg,#d32f2f,#b71c1c);color:white;">
         <div class="card-title" style="color:white;">📨 Рассылка</div>
         <p style="opacity:0.85;font-size:0.8rem;">Отправка сообщения всем участникам группы</p>
@@ -1219,7 +1239,7 @@ async def miniapp_newsletter_page(request: Request):
         btn.disabled = true; btn.textContent = 'Отправка...';
         document.getElementById('nl-status').textContent = 'Запуск рассылки...';
 
-        fetch('/miniapp/admin/api/newsletter?token={token}&gid={group_id}', {{
+        fetch('/miniapp/admin/api/newsletter?gid={group_id}', {{
             method: 'POST',
             headers: {{'Content-Type': 'application/json'}},
             body: JSON.stringify({{text: text}})
@@ -1242,7 +1262,7 @@ async def miniapp_newsletter_page(request: Request):
     </script>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Рассылка", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Рассылка", content, body_class="has-nav"))
 
 
 @router.post("/miniapp/admin/api/newsletter")
@@ -1260,77 +1280,21 @@ async def api_send_newsletter(request: Request):
     if len(text) < 10:
         return JSONResponse({"error": "Текст рассылки слишком короткий (мин. 10 символов)."}, status_code=400)
 
-    import asyncio
-    from datetime import datetime, timezone
-    from core.crypto import decrypt_token
-    from vkbottle import API
-    from database.service import (
-        create_newsletter, update_newsletter_progress, get_setting, set_setting,
-    )
-
-    # Daily cap: 1 newsletter / 24h (matches core/agent.py) to prevent spam abuse
-    # and getting the group's VK token rate-limited.
-    last_sent_str = await get_setting(group_id, "_last_newsletter_at", "")
-    if last_sent_str:
-        try:
-            last_sent = datetime.fromisoformat(last_sent_str)
-            hours_since = (datetime.now(timezone.utc) - last_sent).total_seconds() / 3600
-            if hours_since < 24:
-                return JSONResponse(
-                    {"error": f"Рассылка уже отправлялась сегодня (лимит 1 раз в 24ч). "
-                              f"Осталось ~{24 - hours_since:.1f} ч."},
-                    status_code=429,
-                )
-        except ValueError:
-            pass
+    from tasks.newsletter import enqueue
+    from web.vk_callback import _build_context
 
     try:
-        vk_token = decrypt_token(group.access_token)
-        api = API(token=vk_token)
+        return JSONResponse(await enqueue(await _build_context(group_id), text))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, 400)
+    except Exception:
+        return JSONResponse({"error": "Не удалось подготовить рассылку"}, 503)
 
-        members_resp = await api.groups.get_members(group_id=group_id, count=0)
-        total = members_resp.count if members_resp else 0
-        if total == 0:
-            return JSONResponse({"error": "Нет участников"}, status_code=400)
-
-        nl = await create_newsletter(group_id, text, auth["uid"], total)
-        await set_setting(group_id, "_last_newsletter_at", datetime.now(timezone.utc).isoformat())
-
-        # Send in background
-        async def _send():
-            sent = 0
-            offset = 0
-            batch = 200
-            while offset < total:
-                try:
-                    resp = await api.groups.get_members(group_id=group_id, offset=offset, count=batch)
-                    for member in (resp.items or []):
-                        try:
-                            await api.messages.send(user_id=member, message=text, random_id=0)
-                            sent += 1
-                        except Exception:
-                            pass
-                        await asyncio.sleep(0.05)
-                except Exception:
-                    pass
-                offset += batch
-                await update_newsletter_progress(nl.id, sent)
-            await update_newsletter_progress(nl.id, sent, status="sent")
-
-        asyncio.create_task(_send())
-        return JSONResponse({"ok": True, "total": total, "newsletter_id": nl.id})
-
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
-
-
-# ─── Onboarding ──────────────────────────────────────────────────────────────
 
 @router.get("/miniapp/onboarding")
 async def miniapp_onboarding(request: Request):
     """Onboarding checklist for new groups."""
     auth = _get_auth(request)
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     group_id = int(request.query_params.get("gid", auth.get("gid", 0) if auth else 0))
 
     group = await get_group(group_id) if group_id else None
@@ -1339,18 +1303,50 @@ async def miniapp_onboarding(request: Request):
         return _error_page(err)
 
     # Check what's configured
-    ai_desc = await get_setting(group_id, "ai_group_description", "")
+    ai_desc = await get_setting(group_id, "group_description") or await get_setting(
+        group_id, "ai_group_description"
+    )
     sources = await get_content_sources(group_id)
     autopost = (await get_setting(group_id, "autopost_enabled", "false")).lower() == "true"
     widget = (await get_setting(group_id, "widget_enabled", "false")).lower() == "true"
     telegram = (await get_setting(group_id, "telegram_enabled", "false")).lower() == "true"
 
     steps = [
-        ("ai", "🤖 Настроить ИИ-профиль", "Бот проанализирует группу и создаст персонализированный промпт", bool(ai_desc), f"/miniapp/group/{group_id}?token={token}"),
-        ("sources", "📡 Добавить источники контента", "RSS, VK-группы или сайты для автоматического парсинга", len(sources) > 0, f"/miniapp/group/{group_id}?token={token}"),
-        ("autopost", "📝 Включить автопостинг", "Бот будет сам писать и публиковать посты из источников", autopost, f"/miniapp/group/{group_id}?token={token}"),
-        ("widget", "🏆 Установить виджет", "Рейтинг топ-участников на странице группы", widget, f"/miniapp/group/{group_id}?token={token}"),
-        ("telegram", "📨 Подключить Telegram", "Автоматический кросс-постинг в Telegram-канал", telegram, f"/miniapp/group/{group_id}?token={token}"),
+        (
+            "ai",
+            "🤖 Настроить ИИ-профиль",
+            "Бот проанализирует группу и создаст персонализированный промпт",
+            bool(ai_desc),
+            f"/miniapp/group/{group_id}",
+        ),
+        (
+            "sources",
+            "📡 Добавить источники контента",
+            "RSS, VK-группы или сайты для автоматического парсинга",
+            len(sources) > 0,
+            f"/miniapp/group/{group_id}",
+        ),
+        (
+            "autopost",
+            "📝 Включить автопостинг",
+            "Бот будет сам писать и публиковать посты из источников",
+            autopost,
+            f"/miniapp/group/{group_id}",
+        ),
+        (
+            "widget",
+            "🏆 Установить виджет",
+            "Рейтинг топ-участников на странице группы",
+            widget,
+            f"/miniapp/group/{group_id}",
+        ),
+        (
+            "telegram",
+            "📨 Подключить Telegram",
+            "Автоматический кросс-постинг в Telegram-канал",
+            telegram,
+            f"/miniapp/group/{group_id}",
+        ),
     ]
 
     done_count = sum(1 for _, _, _, done, _ in steps)
@@ -1373,7 +1369,7 @@ async def miniapp_onboarding(request: Request):
         </a>
         """
 
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     content = f"""
     <div class="card" style="background:linear-gradient(135deg,#2688EB,#1565c0);color:white;text-align:center;">
@@ -1392,23 +1388,25 @@ async def miniapp_onboarding(request: Request):
         {steps_html}
     </div>
 
-    <a href="/miniapp/group/{group_id}?token={token}" class="btn" style="display:block;text-align:center;">
+    <a href="/miniapp/group/{group_id}" class="btn" style="display:block;text-align:center;">
         Перейти к настройкам →
     </a>
     {nav}
     """
-    return HTMLResponse(_miniapp_html("Настройка", content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html("Настройка", content, body_class="has-nav"))
 
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
 
 
-def _admin_key_card(token: str, auto_renew: bool = False) -> str:
+def _admin_key_card(auto_renew: bool = False) -> str:
     """Кнопка «🔑 Личный ключ»: VKWebAppGetAuthToken c wall/photos/groups.
 
     Здесь, на стартовой, потому что её VK открывает сам — Bridge работает и на
     Android (остальные страницы мини-аппа там уходят во внешний браузер)."""
-    app_id = settings.VK_MINIAPP_ID or 0
+    if not settings.VK_MINIAPP_ID:
+        return '<div class="card">Личный ключ доступен через панель управления.</div>'
+    app_id = settings.VK_MINIAPP_ID
     return f"""
     <div class="card">
         <div class="card-title">🔑 Личный ключ админа</div>
@@ -1438,11 +1436,23 @@ def _admin_key_card(token: str, auto_renew: bool = False) -> str:
             var fd = new FormData();
             fd.append('access_token', r.access_token || '');
             fd.append('scope', r.scope || '');
+            fd.append('renew', renew ? '1' : '0');
             if (r.expires) fd.append('expires', r.expires);
-            return fetch('/miniapp/admin-key?token={token}', {{
-                method: 'POST', body: fd,
-                headers: {{'X-Requested-With': 'XMLHttpRequest'}}
-            }}).then(function(x) {{ return x.json(); }});
+            const send = () => fetch('/miniapp/admin-key', {{
+                method:'POST',body:fd,headers:{{'X-Requested-With':'XMLHttpRequest'}}
+            }}).then(x=>x.json());
+            if (renew) return send();
+            fd.append('preview','1');
+            return send().then(function(list) {{
+                if (!list.groups) return list;
+                fd.delete('preview');
+                for (const [id,name] of list.groups) {{
+                    if(confirm('Подключить или заменить личный ключ для '+name+' (id '+id+')?'))
+                        fd.append('selected',id);
+                }}
+                if(!fd.has('selected')) return {{error:'Отменено'}};
+                return send();
+            }});
         }})
         .then(function(d) {{
             if (d.ok) {{
@@ -1468,7 +1478,7 @@ def _admin_key_card(token: str, auto_renew: bool = False) -> str:
     """
 
 
-def _widget_install_script(token: str) -> str:
+def _widget_install_script() -> str:
     """JS установки виджета через VK Bridge — общий для стартовой страницы и ⚙️.
 
     На Android VK держит внутри себя только стартовую страницу (её он открывает
@@ -1484,7 +1494,7 @@ def _widget_install_script(token: str) -> str:
         fd.append('step', step);
         if (error) fd.append('error', typeof error === 'string' ? error : JSON.stringify(error));
         if (env) fd.append('env', JSON.stringify(env));
-        return fetch('/miniapp/group/' + groupId + '/widget/client-log?token={token}', {{
+        return fetch('/miniapp/group/' + groupId + '/widget/client-log', {{
             method: 'POST', body: fd,
             headers: {{'X-Requested-With': 'XMLHttpRequest'}}
         }}).catch(function() {{}});
@@ -1514,7 +1524,7 @@ def _widget_install_script(token: str) -> str:
         statusEl.textContent = 'Запрос прав на виджет...';
 
         // 1. Токен с правом app_widget. Если клиент VK метод не поддерживает,
-        // ответа не будет вовсе — ждём 20 с.
+        let pendingToken;
         Promise.race([
             vkBridge.send('VKWebAppGetCommunityToken', {{
                 app_id: {app_id},
@@ -1526,21 +1536,11 @@ def _widget_install_script(token: str) -> str:
             }})
         ])
         .then(function(tokenResult) {{
-            step = 'save';
-            statusEl.textContent = 'Сохранение токена...';
-            var fd = new FormData();
-            fd.append('widget_token', tokenResult.access_token);
-            return fetch('/miniapp/group/' + groupId + '/widget/save-token?token={token}', {{
-                method: 'POST', body: fd,
-                headers: {{'X-Requested-With': 'XMLHttpRequest'}}
-            }}).then(function(r) {{ return r.json(); }});
-        }})
-        .then(function(saveResult) {{
-            // Раньше сбой сохранения проглатывался: виджет ставился, но не обновлялся.
-            if (!saveResult.ok) throw new Error(saveResult.error || 'токен не сохранён');
+            pendingToken = tokenResult.access_token;
+            if (!pendingToken) throw new Error('Нет ключа');
             step = 'code';
             statusEl.textContent = 'Подготовка виджета...';
-            return fetch('/miniapp/group/' + groupId + '/widget/code?token={token}')
+            return fetch('/miniapp/group/' + groupId + '/widget/code')
                 .then(function(r) {{ return r.json(); }});
         }})
         .then(function(data) {{
@@ -1554,18 +1554,19 @@ def _widget_install_script(token: str) -> str:
             }});
         }})
         .then(function(result) {{
-            if (result) {{
-                widgetLog(groupId, 'done');
-                statusEl.innerHTML = '<span style="color:#2e7d32;">✓ Виджет установлен!</span>';
-                var fd = new FormData();
-                fd.append('key', 'widget_enabled');
-                fd.append('value', 'true');
-                fetch('/miniapp/group/' + groupId + '/settings?token={token}', {{
-                    method: 'POST', body: fd,
-                    headers: {{'X-Requested-With': 'XMLHttpRequest'}}
-                }});
-                showToast('Виджет установлен!');
-            }}
+            if (!result || result.result !== true) throw new Error('Установка не подтверждена');
+            step = 'save';
+            var fd = new FormData();
+            fd.append('widget_token', pendingToken);
+            return fetch('/miniapp/group/' + groupId + '/widget/save-token', {{
+                method:'POST',body:fd
+            }}).then(function(r) {{ return r.json(); }});
+        }})
+        .then(function(saveResult) {{
+            if (!saveResult.ok) throw new Error('Токен не сохранён');
+            widgetLog(groupId, 'done');
+            statusEl.textContent = 'Виджет установлен!';
+            showToast('Виджет установлен!');
         }})
         .catch(function(e) {{
             console.error('Widget install error:', e);
@@ -1583,11 +1584,24 @@ def _widget_install_script(token: str) -> str:
 
 @router.get("/miniapp")
 async def miniapp_entry(request: Request):
-    """Entry point — VK opens this URL with launch params."""
-    params = dict(request.query_params)
+    launch = verify_vk_launch_params(dict(request.query_params))
+    response = await _entry(request, launch)
+    if launch:
+        secure = settings.BASE_URL.startswith("https://")
+        response.set_cookie(
+            "vkmini",
+            create_miniapp_token(launch.vk_user_id, launch.vk_group_id),
+            path="/miniapp",
+            max_age=86400,
+            secure=secure,
+            httponly=True,
+            samesite="none" if secure else "lax",
+        )
+    return response
 
-    # Verify VK launch params
-    launch = verify_vk_launch_params(params)
+
+async def _entry(request, launch):
+    """Entry point — VK opens this URL with launch params."""
     if not launch:
         # Fallback: уже выданный токен — используем как есть, БЕЗ продления:
         # раньше /miniapp?token=<старый> выпускал новый на 24 ч, и токен жил вечно.
@@ -1596,11 +1610,10 @@ async def miniapp_entry(request: Request):
             return _error_page("Не удалось проверить подпись VK. Откройте приложение из группы ВКонтакте.")
         vk_user_id = auth["uid"]
         vk_group_id = auth.get("gid", 0)
-        token = request.query_params.get("token", "") or request.query_params.get("t", "")
+
     else:
         vk_user_id = launch.vk_user_id
         vk_group_id = launch.vk_group_id
-        token = create_miniapp_token(vk_user_id, vk_group_id)
 
     # If opened from a specific group
     if vk_group_id:
@@ -1608,16 +1621,17 @@ async def miniapp_entry(request: Request):
         if group:
             # Admin opening for first time? Show onboarding
             if group.admin_vk_id == vk_user_id:
-                ai_desc = await get_setting(vk_group_id, "ai_group_description", "")
-                if not ai_desc:
-                    return RedirectResponse(f"/miniapp/onboarding?token={token}&gid={vk_group_id}", status_code=303)
+                from core.onboarding import is_onboarding_needed
+
+                if await is_onboarding_needed(vk_group_id):
+                    return RedirectResponse(f"/miniapp/onboarding?gid={vk_group_id}", status_code=303)
             # Regular flow — profile page
-            return RedirectResponse(f"/miniapp/profile?token={token}&gid={vk_group_id}", status_code=303)
+            return RedirectResponse(f"/miniapp/profile?gid={vk_group_id}", status_code=303)
 
     # Otherwise show all groups this admin manages
     groups = await get_groups_by_admin(vk_user_id)
     from core.admin_key import needs_renewal
-    key_card = _admin_key_card(token, auto_renew=await needs_renewal(vk_user_id))
+    key_card = _admin_key_card(auto_renew=await needs_renewal(vk_user_id))
 
     if not groups:
         # Админ группы, которую подключал кто-то другой, тоже может дать боту
@@ -1630,7 +1644,7 @@ async def miniapp_entry(request: Request):
         </div>
         {key_card}
         """
-        return HTMLResponse(_miniapp_html("VKAdmin", content, token))
+        return HTMLResponse(_miniapp_html("VKAdmin", content))
 
     # Даже при одной группе админ попадает сюда, а не в профиль: с Android
     # только отсюда можно поставить виджет (см. _widget_install_script).
@@ -1643,11 +1657,11 @@ async def miniapp_entry(request: Request):
             <div class="group-card">
                 <div class="group-info">
                     <h3>{name}</h3>
-                    <p>ID: {g.group_id} <span class="badge badge-green">Работает</span></p>
+                    <p>ID: {g.group_id} <span class="badge">{"Callback настроен" if g.callback_state == "configured" else "Проверьте Callback"}</span></p>
                 </div>
                 <div style="display:flex;gap:6px;">
-                    <a href="/miniapp/profile?token={token}&gid={g.group_id}" class="btn btn-sm">Открыть</a>
-                    <a href="/miniapp/group/{g.group_id}?token={token}" class="btn btn-sm" style="background:#455a64;">⚙️</a>
+                    <a href="/miniapp/profile?gid={g.group_id}" class="btn btn-sm">Открыть</a>
+                    <a href="/miniapp/group/{g.group_id}" class="btn btn-sm" style="background:#455a64;">⚙️</a>
                     <button class="btn btn-sm" style="background:#f57c00;" onclick="installWidget({g.group_id}, 'wstatus-{g.group_id}')">🏆 Виджет</button>
                 </div>
             </div>
@@ -1662,9 +1676,9 @@ async def miniapp_entry(request: Request):
     </div>
     {groups_html}
     {key_card}
-    {_widget_install_script(token)}
+    {_widget_install_script()}
     """
-    return HTMLResponse(_miniapp_html("VKAdmin", content, token))
+    return HTMLResponse(_miniapp_html("VKAdmin", content))
 
 
 # ─── Group settings ───────────────────────────────────────────────────────────
@@ -1675,7 +1689,6 @@ async def miniapp_group_settings(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла. Откройте приложение заново.")
 
-    token = request.query_params.get("token", request.query_params.get("t", ""))
     vk_user_id = auth["uid"]
 
     group = await get_group(group_id)
@@ -1702,7 +1715,7 @@ async def miniapp_group_settings(request: Request, group_id: int):
         for s in section["settings"]:
             key = s["key"]
             current_value = await get_setting(group_id, key, s.get("default", ""))
-            control = _render_miniapp_control(group_id, s, current_value, token)
+            control = _render_miniapp_control(group_id, s, current_value)
             items_html += f"""
             <div class="setting">
                 <div class="setting-label">{s['label']}</div>
@@ -1720,6 +1733,17 @@ async def miniapp_group_settings(request: Request, group_id: int):
         tab_key = TAB_MAP.get(section["title"], "ai")
         tab_sections[tab_key] += card
 
+    connected = await get_setting(group_id, "telegram_enabled") == "true"
+    channel = escape(await get_setting(group_id, "telegram_chat_id"))
+    tab_sections["integrations"] = f"""
+    <div class="card"><div class="card-title">Telegram</div>
+    <p>{"Включён" if connected else "Выключен"} {channel}</p>
+    <form method="post" action="/miniapp/group/{group_id}/telegram">
+    <input type="password" name="bot" autocomplete="off" placeholder="Токен своего бота">
+    <input type="text" name="channel" placeholder="@канал или ID">
+    <button class="btn btn-sm" name="action" value="connect">Включить кросс-постинг</button>
+    <button class="btn btn-sm" name="action" value="disconnect">Отключить</button>
+    </form></div>"""
     # Content sources
     sources = await get_content_sources(group_id)
     sources_rows = ""
@@ -1730,9 +1754,9 @@ async def miniapp_group_settings(request: Request, group_id: int):
             sources_rows += f"""
             <tr>
                 <td><span class="source-type source-type-{type_class}">{escape(type_label)}</span></td>
-                <td><span class="source-url">{escape(s.source_url)}</span></td>
+                <td><span class="source-url">{escape(s.source_url)}</span><br>{escape(s.last_result or "нет проверок")} · {s.last_success_at or "нет успешных загрузок"}</td>
                 <td>
-                    <form method="POST" action="/miniapp/group/{group_id}/sources/delete?token={token}"
+                    <form method="POST" action="/miniapp/group/{group_id}/sources/delete"
                           onsubmit="return confirm('Удалить?');">
                         <input type="hidden" name="source_id" value="{s.id}">
                         <button type="submit" class="btn-delete">✕</button>
@@ -1753,7 +1777,7 @@ async def miniapp_group_settings(request: Request, group_id: int):
     <div class="card">
         <div class="card-title">📡 Источники контента</div>
         {sources_table}
-        <form method="POST" action="/miniapp/group/{group_id}/sources/add?token={token}" class="source-add">
+        <form method="POST" action="/miniapp/group/{group_id}/sources/add" class="source-add">
             <div class="form-group">
                 <label>Тип</label>
                 <select name="source_type" style="width:100px;">
@@ -1784,11 +1808,11 @@ async def miniapp_group_settings(request: Request, group_id: int):
             tasks_rows += f"""
             <tr>
                 <td><span class="source-type source-type-api">{escape(type_label)}</span></td>
-                <td><span class="source-url">{escape(t.source_url or '—')}</span></td>
+                <td><span class="source-url">{escape(t.source_url or "—")}</span></td>
                 <td style="font-size:0.75rem;color:#888;">{escape(t.schedule_cron)}</td>
                 <td style="font-size:0.75rem;color:#888;">{last}</td>
                 <td>
-                    <form method="POST" action="/miniapp/group/{group_id}/tasks/delete?token={token}"
+                    <form method="POST" action="/miniapp/group/{group_id}/tasks/delete"
                           onsubmit="return confirm('Удалить?');">
                         <input type="hidden" name="task_id" value="{t.id}">
                         <button type="submit" class="btn-delete">✕</button>
@@ -1809,7 +1833,7 @@ async def miniapp_group_settings(request: Request, group_id: int):
     <div class="card">
         <div class="card-title">📋 Контент-задачи</div>
         {tasks_table}
-        <form method="POST" action="/miniapp/group/{group_id}/tasks/add?token={token}" class="source-add">
+        <form method="POST" action="/miniapp/group/{group_id}/tasks/add" class="source-add">
             <div class="form-group">
                 <label>Тип</label>
                 <select name="task_type" style="width:120px;">
@@ -1832,7 +1856,9 @@ async def miniapp_group_settings(request: Request, group_id: int):
     """
 
     # AI refresh button
-    ai_desc = await get_setting(group_id, "ai_group_description", "")
+    ai_desc = await get_setting(group_id, "group_description") or await get_setting(
+        group_id, "ai_group_description"
+    )
     ai_status = f'<span style="color:#2e7d32;">Настроен: {escape(ai_desc[:80])}...</span>' if ai_desc else '<span style="color:#d32f2f;">Не настроен — нажмите кнопку ниже</span>'
 
     ai_refresh_html = f"""
@@ -1843,7 +1869,7 @@ async def miniapp_group_settings(request: Request, group_id: int):
             Бот сканирует группу (описание, посты) и настраивает свою личность,
             правила модерации и темы контента автоматически.
         </p>
-        <form method="POST" action="/miniapp/group/{group_id}/ai-refresh?token={token}">
+        <form method="POST" action="/miniapp/group/{group_id}/ai-refresh">
             <button type="submit" class="btn">Обновить ИИ-профиль</button>
         </form>
     </div>
@@ -1853,26 +1879,32 @@ async def miniapp_group_settings(request: Request, group_id: int):
     widget_enabled = (await get_setting(group_id, "widget_enabled", "false")).lower() == "true"
     widget_status = '<span style="color:#2e7d32;">✓ Включён</span>' if widget_enabled else '<span style="color:#888;">Выключен</span>'
 
+    toggle_widget = ""
+    if await get_setting(group_id,"widget_token"):
+        toggle_widget = f"""<form method="post" action="/miniapp/group/{group_id}/widget/toggle">
+            <button class="btn btn-sm" name="enabled" value="{'false' if widget_enabled else 'true'}">
+            {'Выключить' if widget_enabled else 'Включить'} обновления</button></form>"""
     widget_html = f"""
     <div class="card">
         <div class="card-title">🏆 Виджет-лидерборд</div>
         <p style="font-size:0.85rem;margin-bottom:6px;">Статус: {widget_status}</p>
         <p style="font-size:0.78rem;color:#888;margin-bottom:12px;">
             Виджет показывает рейтинг топ-участников прямо на странице группы.
-            Участники получают XP за сообщения, лайки и репосты.
+            При включённой геймификации участники получают XP за комментарии, лайки и репосты.
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn" onclick="installWidget({group_id}, 'widget-status')">Установить виджет</button>
             <button class="btn" style="background:#4caf50;" onclick="refreshWidget()">Обновить данные</button>
         </div>
+        {toggle_widget}
         <p id="widget-status" style="font-size:0.8rem;color:#888;margin-top:8px;"></p>
     </div>
-    {_widget_install_script(token)}
+    {_widget_install_script()}
     <script>
     function refreshWidget() {{
         var statusEl = document.getElementById('widget-status');
         statusEl.textContent = 'Обновление...';
-        fetch('/miniapp/group/{group_id}/widget/refresh?token={token}', {{method: 'POST'}})
+        fetch('/miniapp/group/{group_id}/widget/refresh', {{method: 'POST'}})
             .then(function(r) {{ return r.json(); }})
             .then(function(data) {{
                 if (data.ok) {{
@@ -1888,7 +1920,7 @@ async def miniapp_group_settings(request: Request, group_id: int):
     """
 
     name = escape(group.group_name or f"Группа {group_id}")
-    nav = _bottom_nav("settings", token, group_id, True)
+    nav = _bottom_nav("settings", group_id, True)
 
     content = f"""
     <div class="card" style="background: linear-gradient(135deg, #2688EB, #1f7ad8); color: white;">
@@ -1897,11 +1929,11 @@ async def miniapp_group_settings(request: Request, group_id: int):
     </div>
 
     <div style="display:flex;gap:6px;margin-bottom:8px;overflow-x:auto;">
-        <a href="/miniapp/admin/create-post?token={token}&gid={group_id}" class="btn btn-sm" style="white-space:nowrap;">✏️ Пост</a>
-        <a href="/miniapp/admin/calendar?token={token}&gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#7b1fa2;">📅 План</a>
-        <a href="/miniapp/admin/analytics?token={token}&gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#0d47a1;">📊 Стата</a>
-        <a href="/miniapp/admin/suggestions?token={token}&gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#f57c00;">📝 Предложка</a>
-        <a href="/miniapp/admin/newsletter?token={token}&gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#d32f2f;">📨 Рассылка</a>
+        <a href="/miniapp/admin/create-post?gid={group_id}" class="btn btn-sm" style="white-space:nowrap;">✏️ Пост</a>
+        <a href="/miniapp/admin/calendar?gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#7b1fa2;">📅 План</a>
+        <a href="/miniapp/admin/analytics?gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#0d47a1;">📊 Стата</a>
+        <a href="/miniapp/admin/suggestions?gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#f57c00;">📝 Предложка</a>
+        <a href="/miniapp/admin/newsletter?gid={group_id}" class="btn btn-sm" style="white-space:nowrap;background:#d32f2f;">📨 Рассылка</a>
     </div>
 
     <div class="settings-tabs">
@@ -1941,14 +1973,14 @@ async def miniapp_group_settings(request: Request, group_id: int):
     </script>
     {nav}
     """
-    return HTMLResponse(_miniapp_html(name, content, token, body_class="has-nav"))
+    return HTMLResponse(_miniapp_html(name, content, body_class="has-nav"))
 
 
-def _render_miniapp_control(group_id: int, setting: dict, current_value: str, token: str) -> str:
-    """Render input control for Mini App (compact, with token)."""
+def _render_miniapp_control(group_id: int, setting: dict, current_value: str) -> str:
+    """Render input control for Mini App."""
     key = setting["key"]
     stype = setting.get("type", "text")
-    action = f"/miniapp/group/{group_id}/settings?token={token}"
+    action = f"/miniapp/group/{group_id}/settings"
 
     if stype == "toggle":
         checked = "checked" if current_value.lower() == "true" else ""
@@ -2007,7 +2039,6 @@ async def miniapp_update_setting(request: Request, group_id: int):
             return JSONResponse({"error": "Сессия истекла"}, status_code=401)
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -2019,7 +2050,7 @@ async def miniapp_update_setting(request: Request, group_id: int):
     values = form.getlist("value")
     value = str(values[-1]).strip() if values else ""
 
-    if key not in MINIAPP_SETTING_KEYS:
+    if key not in MINIAPP_SETTING_KEYS or not valid_setting(key, value):
         logger.warning(f"Mini App: rejected setting key {key!r} for group {group_id}")
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
             return JSONResponse({"error": "Недопустимая настройка"}, status_code=400)
@@ -2030,7 +2061,7 @@ async def miniapp_update_setting(request: Request, group_id: int):
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
         return JSONResponse({"ok": True})
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 @router.post("/miniapp/group/{group_id}/sources/add")
@@ -2039,7 +2070,6 @@ async def miniapp_add_source(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         return _error_page("Нет доступа")
@@ -2052,7 +2082,7 @@ async def miniapp_add_source(request: Request, group_id: int):
     if source_url:
         await add_content_source(group_id, source_type, source_url, filter_keywords)
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 @router.post("/miniapp/group/{group_id}/tasks/add")
@@ -2061,7 +2091,6 @@ async def miniapp_add_task(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         return _error_page("Нет доступа")
@@ -2071,6 +2100,12 @@ async def miniapp_add_task(request: Request, group_id: int):
     source_url = str(form.get("source_url", "")).strip()
     schedule_cron = str(form.get("schedule_cron", "")).strip()
 
+    if (
+        task_type not in {"article", "digest"}
+        or not source_url.startswith(("http://", "https://"))
+        or not schedule_cron
+    ):
+        return _error_page("Укажите тип задачи, URL и расписание")
     if schedule_cron:
         try:
             from croniter import croniter
@@ -2078,13 +2113,15 @@ async def miniapp_add_task(request: Request, group_id: int):
         except Exception:
             return _error_page(f"Неверный cron: {escape(schedule_cron)}")
 
-        name = f"{task_type}_{source_url.split('/')[-1] if source_url else 'manual'}"
+        name = f"{task_type}_{digest([source_url, schedule_cron])[:16]}"
+        if any(t.name == name for t in await get_content_tasks(group_id)):
+            return _error_page("Задача уже существует")
         await create_content_task(
             group_id=group_id, name=name, task_type=task_type,
             schedule_cron=schedule_cron, source_url=source_url,
         )
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 @router.post("/miniapp/group/{group_id}/tasks/delete")
@@ -2093,7 +2130,6 @@ async def miniapp_delete_task(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         return _error_page("Нет доступа")
@@ -2103,7 +2139,7 @@ async def miniapp_delete_task(request: Request, group_id: int):
     if task_id:
         await delete_content_task(task_id, group_id)
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 @router.post("/miniapp/group/{group_id}/ai-refresh")
@@ -2112,7 +2148,6 @@ async def miniapp_ai_refresh(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         return _error_page("Нет доступа")
@@ -2122,11 +2157,12 @@ async def miniapp_ai_refresh(request: Request, group_id: int):
 
     try:
         vk_token = decrypt_token(group.access_token)
-        await setup_group_ai(group_id, vk_token)
-    except Exception as e:
-        logger.error(f"AI refresh failed for group {group_id}: {e}")
+        if not await setup_group_ai(group_id, vk_token):
+            return _error_page("Не удалось обновить профиль")
+    except Exception:
+        return _error_page("Не удалось обновить профиль")
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 @router.post("/miniapp/group/{group_id}/sources/delete")
@@ -2135,7 +2171,6 @@ async def miniapp_delete_source(request: Request, group_id: int):
     if not auth:
         return _error_page("Сессия истекла")
 
-    token = request.query_params.get("token", "")
     group = await get_group(group_id)
     if not group or group.admin_vk_id != auth["uid"]:
         return _error_page("Нет доступа")
@@ -2145,10 +2180,21 @@ async def miniapp_delete_source(request: Request, group_id: int):
     if source_id:
         await delete_content_source(source_id, group_id)
 
-    return RedirectResponse(f"/miniapp/group/{group_id}?token={token}&msg=saved", status_code=303)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", status_code=303)
 
 
 # ─── Widget API ────────────────────────────────────────────────────────────
+
+@router.post("/miniapp/group/{group_id}/widget/toggle")
+async def toggle_widget_refresh(request:Request,group_id:int):
+    if err:=_admin_check(_get_auth(request),await get_group(group_id)):
+        return _error_page(err)
+    enabled=(await request.form()).get("enabled")
+    if enabled not in ("true","false") or not await get_setting(group_id,"widget_token"):
+        return _error_page("Сначала установите виджет")
+    await set_setting(group_id,"widget_enabled",enabled)
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved",303)
+
 
 @router.post("/miniapp/group/{group_id}/widget/save-token")
 async def miniapp_widget_save_token(request: Request, group_id: int):
@@ -2166,7 +2212,9 @@ async def miniapp_widget_save_token(request: Request, group_id: int):
     if not widget_token:
         return JSONResponse({"error": "Токен не передан"}, status_code=400)
 
-    await set_setting(group_id, "widget_token", widget_token)
+    from database.service import set_many_settings
+
+    await set_many_settings({group_id: {"widget_token": widget_token, "widget_enabled": "true"}})
     logger.info(f"Widget token saved for group {group_id}")
     return JSONResponse({"ok": True})
 
@@ -2192,8 +2240,6 @@ async def miniapp_admin_key(request: Request):
     token = str(form.get("access_token", "")).strip()
     scope = str(form.get("scope", "")).strip()
     raw_expires = str(form.get("expires", "") or "0")
-    logger.info(f"Admin key via Mini App: user={uid} scope={scope!r} expires={raw_expires!r} "
-                f"fields={sorted(form.keys())}")
     if not token:
         return JSONResponse({"error": "VK не передал ключ"}, status_code=400)
     missing = admin_key.missing_rights(scope)
@@ -2203,16 +2249,33 @@ async def miniapp_admin_key(request: Request):
 
     try:
         expires = int(float(raw_expires))
-    except ValueError:
-        expires = 0
+    except (ValueError, OverflowError):
+        return JSONResponse({"error": "Некорректный срок"}, 400)
+    if expires < 0:
+        return JSONResponse({"error": "Срок ключа истёк"}, 400)
     if expires > 1_000_000_000:  # пришло время истечения, а не срок
         expires -= int(time.time())
+        if expires <= 0:
+            return JSONResponse({"error": "Срок ключа истёк"}, 400)
     tokens = admin_key.TokenSet(
-        access_token=token, refresh_token="", device_id="",
-        expires_in=expires if expires > 0 else admin_key.NO_EXPIRY, user_id=uid, scope=scope,
+        access_token=token,
+        refresh_token="",
+        device_id="",
+        expires_in=min(expires, 86400) if expires > 0 else 86400,
+        user_id=uid,
+        scope=scope,
     )
     try:
-        connected = await admin_key.connect_admin_key(tokens, expected_user_id=uid)
+        selected = {int(v) for v in form.getlist("selected") if str(v).isdecimal()}
+        preview = form.get("preview") == "1"
+        renew = form.get("renew") == "1"
+        if not (selected or preview or renew):
+            return JSONResponse({"error": "Выберите группу"}, 400)
+        connected = await admin_key.connect_admin_key(
+            tokens, expected_user_id=uid, renew_only=renew, selected=selected or None, preview=preview
+        )
+        if preview:
+            return JSONResponse({"groups": connected})
     except admin_key.AdminKeyError as e:
         logger.warning(f"Admin key via Mini App not connected: {e}")
         return JSONResponse({"error": str(e)}, status_code=400)
@@ -2236,7 +2299,7 @@ async def miniapp_widget_client_log(request: Request, group_id: int):
     error = str(form.get("error", ""))[:500]
     env = str(form.get("env", ""))[:300]  # где открыта страница: внутри VK или нет
     if error:
-        logger.warning(f"Widget install failed on client: group={group_id} step={step} error={error!r}")
+        logger.warning(f"Widget install failed on client: group={group_id} step={step}")
         await set_setting(group_id, "widget_install_error", f"шаг «{step}»: {error}")
     else:
         logger.info(f"Widget install: group={group_id} step={step} env={env!r}")
@@ -2271,7 +2334,9 @@ async def miniapp_widget_code(request: Request, group_id: int):
 
 
 @router.api_route(
-    "/miniapp/group/{group_id}/widget/refresh", methods=["GET", "POST"], include_in_schema=False,
+    "/miniapp/group/{group_id}/widget/refresh",
+    methods=["POST"],
+    include_in_schema=False,
 )
 async def miniapp_widget_refresh(request: Request, group_id: int):
     """Force-refresh the widget data."""
@@ -2283,7 +2348,10 @@ async def miniapp_widget_refresh(request: Request, group_id: int):
     if not group or group.admin_vk_id != auth["uid"]:
         return JSONResponse({"error": "Нет доступа"}, status_code=403)
 
-    await set_setting(group_id, "widget_enabled", "true")
+    if await get_setting(group_id, "widget_enabled") != "true" or not await get_setting(
+        group_id, "widget_token"
+    ):
+        return JSONResponse({"error": "Сначала установите виджет"}, 409)
 
     from core.widgets import update_widget_for_group
     success, message = await update_widget_for_group(group_id)
@@ -2292,3 +2360,31 @@ async def miniapp_widget_refresh(request: Request, group_id: int):
         return JSONResponse({"ok": True, "message": message})
 
     return JSONResponse({"ok": False, "error": message})
+
+
+@router.post("/miniapp/group/{group_id}/telegram")
+async def telegram(request: Request, group_id: int):
+    import re
+    from core.telegram import check_bot_token
+    from database.service import set_many_settings
+
+    if error := _admin_check(_get_auth(request), await get_group(group_id)):
+        return _error_page(error)
+    data = await request.form()
+    bot = str(data.get("bot", "")).strip()
+    channel = str(data.get("channel", "")).strip()
+    if data.get("action") == "disconnect":
+        await set_many_settings(
+            {group_id: {"telegram_enabled": "false", "telegram_bot_token": "", "telegram_chat_id": ""}}
+        )
+    else:
+        if (
+            not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{20,100}", bot)
+            or not re.fullmatch(r"(@[A-Za-z0-9_]{5,32}|-?[0-9]{1,20})", channel)
+            or not await check_bot_token(bot)
+        ):
+            return _error_page("Проверьте токен Telegram и адрес канала")
+        await set_many_settings(
+            {group_id: {"telegram_enabled": "true", "telegram_bot_token": bot, "telegram_chat_id": channel}}
+        )
+    return RedirectResponse(f"/miniapp/group/{group_id}?msg=saved", 303)

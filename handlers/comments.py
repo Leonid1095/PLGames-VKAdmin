@@ -33,11 +33,18 @@ async def handle_wall_comment(ctx: GroupContext, event_object: dict) -> None:
     if from_id == -ctx.group_id:
         return
 
-    logger.info(f"[COMMENT] group={ctx.group_id} post={post_id} from={from_id}: {stripped[:80]}")
+    logger.info(f"[COMMENT] group={ctx.group_id} post={post_id} from={from_id}")
 
     # ── Reputation (+ / -) — only if gamification enabled ──
     gamification_on = (await get_setting(ctx.group_id, "gamification_enabled", "false")).lower() == "true"
-    if gamification_on and from_id > 0 and reply_to_user and reply_to_user > 0 and from_id != reply_to_user:
+    if (
+        not event_object.get("_edit")
+        and gamification_on
+        and from_id > 0
+        and reply_to_user
+        and reply_to_user > 0
+        and from_id != reply_to_user
+    ):
         if stripped == "+":
             new_rep = await modify_reputation(ctx.group_id, reply_to_user, 1)
             try:
@@ -74,8 +81,14 @@ async def handle_wall_comment(ctx: GroupContext, event_object: dict) -> None:
             is_toxic = True
     if not is_toxic:
         is_toxic = await analyze_toxicity(ctx.group_id, stripped)
+    if is_toxic is None:
+        logger.warning("Moderation unavailable for group %s comment %s", ctx.group_id, comment_id)
+        return
     if is_toxic:
         await _moderate(ctx, owner_id, post_id, comment_id, from_id, stripped)
+        return
+
+    if event_object.get("_edit"):
         return
 
     # ── Gamification: Award XP (only if enabled; people only, not communities) ──
@@ -134,6 +147,9 @@ async def handle_wall_comment(ctx: GroupContext, event_object: dict) -> None:
             + no_reply_rule
         )
 
+    for field in ("ai_group_description", "ai_faq", "ai_site_knowledge"):
+        if ai_ctx.get(field):
+            system_prompt += "\n" + ai_ctx[field]
     reply_text = await generate_response(
         prompt=f"Комментарий: «{stripped}»",
         system_prompt=system_prompt,
@@ -185,7 +201,23 @@ async def _moderate(
     strikes = 0
     if from_id > 0:
         try:
-            strikes = await add_warning(ctx.group_id, from_id)
+            from database.engine import async_session
+            from database.models import Operation
+            from database.service import _upsert
+
+            async with async_session.begin() as s:
+                unique = await s.execute(
+                    _upsert(Operation)
+                    .values(
+                        key=f"strike:{ctx.group_id}:{post_id}:{comment_id}",
+                        group_id=ctx.group_id,
+                        fingerprint=str(from_id),
+                        result="{}",
+                    )
+                    .on_conflict_do_nothing()
+                )
+            if unique.rowcount:
+                strikes = await add_warning(ctx.group_id, from_id)
             if strikes >= 3:
                 logger.info(f"[BAN] User {from_id} reached {strikes} strikes. Banning.")
                 try:
@@ -196,6 +228,9 @@ async def _moderate(
                         comment="Автобан ИИ за систематические нарушения",
                         comment_visible=1,
                     )
+                    from database.service import create_ban_record
+
+                    await create_ban_record(ctx.group_id, from_id, 0, "Автобан за систематические нарушения")
                     await clear_warnings(ctx.group_id, from_id)
                 except Exception as e:
                     ban_failed = True

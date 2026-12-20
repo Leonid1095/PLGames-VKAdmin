@@ -1,11 +1,17 @@
 """VK Callback API endpoint — receives events from all connected groups."""
 
 import asyncio
+import json
+from sqlalchemy import update, select, delete
+from core.operations import digest
+from core.crypto import encrypt_token
+from database.models import CallbackEvent
+from database.engine import async_session
+from database.service import _upsert
 import hmac
 import logging
 import re
 import time
-from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Request
 from fastapi.responses import PlainTextResponse
@@ -26,10 +32,6 @@ from handlers.comments import handle_wall_comment
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# LRU cache for event deduplication
-_processed_events: OrderedDict[str, None] = OrderedDict()
-_MAX_EVENTS_CACHE = 10000
 
 # Strong refs to in-flight handlers so they aren't garbage-collected mid-run
 # (asyncio only holds a weak ref to tasks). Discarded when each task finishes.
@@ -59,25 +61,7 @@ def _event_key(group_id: int, event_id: str) -> str:
     return f"{group_id}:{event_id}"
 
 
-def _check_and_add_event(group_id: int, event_id: str) -> bool:
-    """Returns True if event is duplicate (already seen)."""
-    key = _event_key(group_id, event_id)
-    if key in _processed_events:
-        _processed_events.move_to_end(key)
-        return True
-    _processed_events[key] = None
-    while len(_processed_events) > _MAX_EVENTS_CACHE:
-        _processed_events.popitem(last=False)
-    return False
-
-
 def _spawn(coro, event_key: str | None) -> None:
-    """Run an event handler in the background without losing it or its errors.
-
-    Keeps a strong ref (avoid GC), logs any exception (no silent swallowing),
-    and on failure un-marks the event from the dedup cache so a VK redelivery
-    of the same event_id is reprocessed instead of being dropped.
-    """
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
 
@@ -87,12 +71,7 @@ def _spawn(coro, event_key: str | None) -> None:
             return
         exc = t.exception()
         if exc is not None:
-            logger.error(
-                "Background event handler failed (event=%s): %r",
-                event_key, exc, exc_info=exc,
-            )
-            if event_key is not None:
-                _processed_events.pop(event_key, None)
+            logger.error("Callback handler failed (%s)", type(exc).__name__)
 
     task.add_done_callback(_done)
 
@@ -115,14 +94,26 @@ async def _build_context(group_id: int) -> GroupContext | None:
 
 # ─── Event processors ───────────────────────────────────────────────────────
 
+_dialog_locks = [asyncio.Lock() for _ in range(256)]
+
+
 async def _process_message(ctx: GroupContext, obj: dict):
+    message = obj.get("message", obj)
+    uid = message.get("from_id", 0)
+    if uid <= 0:
+        return
+    async with _dialog_locks[hash((ctx.group_id, uid, message.get("peer_id", uid))) % len(_dialog_locks)]:
+        await _reply(ctx, obj)
+
+
+async def _reply(ctx, obj):
     message = obj.get("message", obj)
     from_id = message.get("from_id", 0)
     text = message.get("text", "")
     peer_id = message.get("peer_id", from_id)
     attachments = message.get("attachments", []) or []
 
-    is_admin = (from_id == ctx.admin_vk_id)
+    is_admin = from_id == ctx.admin_vk_id and peer_id == from_id
     is_chat = peer_id >= 2_000_000_000
 
     # ── Живой админ в диалоге: после эскалации или ручного ответа админа
@@ -176,13 +167,24 @@ async def _process_message(ctx: GroupContext, obj: dict):
                 logger.error(f"Failed to send onboarding message to {peer_id}: {e}")
             return
 
-    reply = await run_agent(ctx, user_id=from_id, text=text.strip(), is_admin=is_admin)
+    if not is_admin and re.search(
+        r"(?i)\b(?:позови(?:те)?|вызови(?:те)?|нужен)\s+(?:живой\s+)?(?:админ\w*|человек\w*|оператор\w*)", text
+    ):
+        from core.escalation import escalate_to_admin
 
+        reply = await escalate_to_admin(ctx, from_id, text, peer_id=peer_id)
+    else:
+        reply = await run_agent(ctx, user_id=from_id, text=text.strip(), is_admin=is_admin, peer_id=peer_id)
+    if (
+        not is_admin
+        and not is_chat
+        and not reply.startswith("Позвал живого админа")
+        and await is_human_mode_active(ctx.group_id, from_id)
+    ):
+        return
     if reply:
-        try:
-            await ctx.api.messages.send(peer_id=peer_id, message=reply, random_id=0)
-        except Exception as e:
-            logger.error(f"Failed to send message to {peer_id}: {e}")
+        for start in range(0, len(reply), 3900):
+            await ctx.api.messages.send(peer_id=peer_id, message=reply[start : start + 3900], random_id=0)
 
 
 async def _process_message_reply(ctx: GroupContext, obj: dict):
@@ -344,6 +346,8 @@ async def vk_callback(request: Request):
     except Exception:
         return PlainTextResponse("ok")
 
+    if not isinstance(data, dict) or not isinstance(data.get("group_id"), int):
+        return PlainTextResponse("error", 400)
     event_type = data.get("type", "")
     group_id = data.get("group_id", 0)
     event_id = data.get("event_id", "")
@@ -381,46 +385,86 @@ async def vk_callback(request: Request):
         logger.warning(f"Rejecting event for group {group_id}: no secret_key set")
         return PlainTextResponse("ok")
 
-    # ── Rate limit ──
-    if _check_rate_limit(group_id):
-        logger.warning(f"Rate limit exceeded for group {group_id}")
+    if not isinstance(event_type, str) or event_type not in _handlers:
         return PlainTextResponse("ok")
-
-    # ── Deduplicate ──
-    if event_id:
-        if _check_and_add_event(group_id, event_id):
-            return PlainTextResponse("ok")
-
-    # ── Build context ──
-    ctx = await _build_context(group_id)
-    if not ctx:
-        return PlainTextResponse("ok")
-
+    logger.info("VK event accepted: type=%s group=%s", event_type, group_id)
     obj = data.get("object", {})
-    event_key = _event_key(group_id, event_id) if event_id else None
-
-    # Operational visibility: every accepted event leaves a trace so we can see
-    # *what* VK actually delivers (the bare uvicorn "200 OK" hides the type).
-    logger.info(f"VK event accepted: type={event_type} group={group_id}")
-
-    # ── Dispatch event ──
-    if event_type == "message_new":
-        _spawn(_process_message(ctx, obj), event_key)
-    elif event_type == "message_reply":
-        _spawn(_process_message_reply(ctx, obj), event_key)
-    elif event_type == "wall_reply_new":
-        _spawn(_process_wall_reply(ctx, obj), event_key)
-    elif event_type == "group_join":
-        _spawn(_process_group_join(ctx, obj), event_key)
-    elif event_type == "group_leave":
-        _spawn(_process_group_leave(ctx, obj), event_key)
-    elif event_type == "like_add":
-        _spawn(_process_like(ctx, obj), event_key)
-    elif event_type == "wall_repost":
-        _spawn(_process_repost(ctx, obj), event_key)
-    else:
-        # Not silently dropped: surfaces event types enabled in VK that we don't
-        # handle yet (e.g. message_new not enabled, message_reply, wall_post_new).
-        logger.info(f"VK event has no handler, ignored: type={event_type} group={group_id}")
-
+    key = _event_key(group_id, str(event_id or digest([event_type, obj])))
+    async with async_session.begin() as s:
+        created = await s.execute(
+            _upsert(CallbackEvent)
+            .values(group_id=group_id, event_key=key, payload=encrypt_token(json.dumps([event_type, obj])))
+            .on_conflict_do_nothing()
+        )
+    if created.rowcount and not _check_rate_limit(group_id):
+        _spawn(_deliver(key), key)
     return PlainTextResponse("ok")
+
+
+_handlers = {
+    "message_new": _process_message,
+    "message_reply": _process_message_reply,
+    "wall_reply_new": _process_wall_reply,
+    "wall_reply_edit": _process_wall_reply,
+    "group_join": _process_group_join,
+    "group_leave": _process_group_leave,
+    "like_add": _process_like,
+    "wall_repost": _process_repost,
+}
+
+
+async def _deliver(key):
+    async with async_session.begin() as s:
+        event = await s.scalar(
+            update(CallbackEvent)
+            .where(CallbackEvent.event_key == key, CallbackEvent.status == "queued")
+            .values(status="processing", updated_at=datetime.now(timezone.utc))
+            .returning(CallbackEvent)
+        )
+    if not event:
+        return
+    try:
+        kind, obj = json.loads(decrypt_token(event.payload))
+        if kind == "wall_reply_edit":
+            obj["_edit"] = True
+        ctx = await _build_context(event.group_id)
+        if not ctx:
+            raise RuntimeError
+        await _handlers[kind](ctx, obj)
+        values = dict(status="done", payload="")
+    except Exception as e:
+        logger.error("Callback %s needs review (%s)", event.id, type(e).__name__)
+        values = dict(status="uncertain")
+    async with async_session.begin() as s:
+        await s.execute(
+            update(CallbackEvent)
+            .where(CallbackEvent.id == event.id)
+            .values(**values, updated_at=datetime.now(timezone.utc))
+        )
+
+
+async def drain_events():
+    now = datetime.now(timezone.utc)
+    async with async_session.begin() as s:
+        await s.execute(
+            update(CallbackEvent)
+            .where(CallbackEvent.status == "processing", CallbackEvent.updated_at < now - timedelta(minutes=30))
+            .values(status="uncertain")
+        )
+        await s.execute(
+            delete(CallbackEvent).where(
+                CallbackEvent.status.in_(["done", "uncertain"]),
+                CallbackEvent.updated_at < now - timedelta(days=30),
+            )
+        )
+        pending = list(
+            await s.execute(
+                select(CallbackEvent.group_id, CallbackEvent.event_key)
+                .where(CallbackEvent.status == "queued")
+                .order_by(CallbackEvent.id)
+                .limit(500)
+            )
+        )
+    for gid, key in pending:
+        if not _check_rate_limit(gid):
+            _spawn(_deliver(key), key)

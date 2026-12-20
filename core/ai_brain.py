@@ -44,14 +44,14 @@ async def _call_llm(messages: list[dict], model: str = None, group_id: int = Non
             # Auth/permission errors are not transient — retrying just wastes
             # time and quota. Surface immediately (the startup health-check and
             # /api/health/llm explain the root cause to the operator).
-            logger.error(f"AI provider rejected the key (no retry): {e}")
+            logger.error(f"AI provider rejected the key (no retry): {type(e).__name__}")
             return "Извините, произошла ошибка при обращении к ИИ. Попробуйте позже."
         except Exception as e:
-            logger.warning(f"AI provider error (attempt {attempt + 1}/{max_retries}): {e}")
+            logger.warning(f"AI provider error (attempt {attempt + 1}/{max_retries}): {type(e).__name__}")
             if attempt < max_retries - 1:
                 await asyncio.sleep(2 ** attempt)
             else:
-                logger.error(f"AI provider failed after {max_retries} attempts: {e}")
+                logger.error(f"AI provider failed after {max_retries} attempts: {type(e).__name__}")
                 return "Извините, произошла ошибка при обращении к ИИ. Попробуйте позже."
 
 # ─── Group context helper ────────────────────────────────────────────────────
@@ -64,7 +64,8 @@ async def _get_group_ai_context(group_id: int) -> dict:
         "ai_system_prompt": await get_setting(group_id, "ai_system_prompt", ""),
         "ai_moderation_rules": await get_setting(group_id, "ai_moderation_rules", ""),
         "ai_content_topics": await get_setting(group_id, "ai_content_topics", ""),
-        "ai_group_description": await get_setting(group_id, "ai_group_description", ""),
+        "ai_group_description": await get_setting(group_id, "group_description")
+        or await get_setting(group_id, "ai_group_description"),
         "ai_tone": await get_setting(group_id, "ai_tone", "friendly"),
         # Зона знаний «живого админа»: ручной FAQ и выжимка с сайта группы.
         "ai_faq": await get_setting(group_id, "ai_faq", ""),
@@ -95,7 +96,7 @@ _MODERATION_LEVEL_PROMPTS = {
 # Backward compat: old string values -> numeric
 _LEGACY_MODERATION_MAP = {"low": "2", "medium": "3", "high": "4"}
 
-async def analyze_toxicity(group_id: int, text: str) -> bool:
+async def analyze_toxicity(group_id: int, text: str) -> bool | None:
     """Returns True if the comment should be deleted. Uses group-specific rules."""
     from database.service import get_setting
 
@@ -127,7 +128,8 @@ async def analyze_toxicity(group_id: int, text: str) -> bool:
     # On an LLM error the reply starts with «Извините…» → not «ДА» → fail-safe (keep).
     tokens = (result or "").strip().upper().split()
     first = tokens[0].strip(".!?,:;»«\"'()") if tokens else ""
-    return first == "ДА"
+    return {"ДА": True, "НЕТ": False}.get(first)
+
 
 # ─── Public: Post generation ──────────────────────────────────────────────────
 
@@ -136,7 +138,6 @@ async def generate_post(group_id: int, topic: str = "") -> str:
     Generate a VK wall post. Used by manual /пост command.
     For automated posting, use content_writer.write_from_source() instead.
     """
-    from database.service import get_setting
 
     ctx = await _get_group_ai_context(group_id)
 

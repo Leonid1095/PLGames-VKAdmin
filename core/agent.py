@@ -17,7 +17,7 @@ from openai import (
 )
 from core.config import settings
 from core.group_context import GroupContext
-from core.text_guard import is_publishable
+from core.text_guard import is_publishable, is_delivery_error
 
 logger = logging.getLogger(__name__)
 
@@ -28,23 +28,24 @@ ADMIN_TOOLS = [
         "type": "function",
         "function": {
             "name": "publish_post",
-            "description": "Write and publish a post to the group wall. Use when admin asks to write/publish/post something.",
+            "description": "Prepare a draft for explicit approval. Use when admin asks to write/publish/post something.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "description": "Topic or full text for the post"
+                        "description": "Topic for generating a draft only. For supplied text use text field.",
                     },
+                    "text": {"type": "string", "description": "Exact supplied text. Never rewrite."},
                     "with_image": {
                         "type": "boolean",
-                        "description": "Attach a thematic image",
-                        "default": True
-                    }
+                        "description": "Find a thematic image only when explicitly requested",
+                        "default": False,
+                    },
                 },
-                "required": ["topic"]
-            }
-        }
+                "required": [],
+            },
+        },
     },
     {
         "type": "function",
@@ -55,11 +56,15 @@ ADMIN_TOOLS = [
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Source URL to read and rewrite"},
-                    "instruction": {"type": "string", "description": "Additional instructions (tone, focus, length)", "default": ""}
+                    "instruction": {
+                        "type": "string",
+                        "description": "Additional instructions (tone, focus, length)",
+                        "default": "",
+                    },
                 },
-                "required": ["url"]
-            }
-        }
+                "required": ["url"],
+            },
+        },
     },
     {
         "type": "function",
@@ -70,16 +75,19 @@ ADMIN_TOOLS = [
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "Post text"},
-                    "time": {"type": "string", "description": "Time in HH:MM format (UTC)"},
+                    "time": {
+                        "type": "string",
+                        "description": "HH:MM in Moscow time or future ISO 8601 with timezone offset",
+                    },
                     "generate": {
                         "type": "boolean",
                         "description": "If true, generate post from topic instead of using text literally",
-                        "default": False
-                    }
+                        "default": False,
+                    },
                 },
-                "required": ["text", "time"]
-            }
-        }
+                "required": ["text", "time"],
+            },
+        },
     },
     {
         "type": "function",
@@ -90,11 +98,11 @@ ADMIN_TOOLS = [
                 "type": "object",
                 "properties": {
                     "user_id": {"type": "integer", "description": "VK user ID to ban"},
-                    "reason": {"type": "string", "description": "Ban reason", "default": "Нарушение правил"}
+                    "reason": {"type": "string", "description": "Ban reason", "default": "Нарушение правил"},
                 },
-                "required": ["user_id"]
-            }
-        }
+                "required": ["user_id"],
+            },
+        },
     },
     {
         "type": "function",
@@ -103,36 +111,34 @@ ADMIN_TOOLS = [
             "description": "Unban a user. Use when admin says to unban someone.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "user_id": {"type": "integer", "description": "VK user ID to unban"}
-                },
-                "required": ["user_id"]
-            }
-        }
+                "properties": {"user_id": {"type": "integer", "description": "VK user ID to unban"}},
+                "required": ["user_id"],
+            },
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "get_stats",
             "description": "Get group statistics: members, posts, engagement. Use when admin asks about stats, analytics, how things are going.",
-            "parameters": {"type": "object", "properties": {}}
-        }
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "get_content_plan",
             "description": "Show today's scheduled posts. Use when admin asks about content plan, schedule, what's planned.",
-            "parameters": {"type": "object", "properties": {}}
-        }
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "get_suggestions",
             "description": "Show pending user-suggested posts. Use when admin asks about suggestions, предложка.",
-            "parameters": {"type": "object", "properties": {}}
-        }
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
     {
         "type": "function",
@@ -144,39 +150,43 @@ ADMIN_TOOLS = [
                 "properties": {
                     "suggestion_id": {"type": "integer", "description": "Suggestion ID"},
                     "action": {"type": "string", "enum": ["accept", "reject"]},
-                    "reason": {"type": "string", "description": "Rejection reason (if rejecting)", "default": ""}
+                    "reason": {
+                        "type": "string",
+                        "description": "Rejection reason (if rejecting)",
+                        "default": "",
+                    },
                 },
-                "required": ["suggestion_id", "action"]
-            }
-        }
+                "required": ["suggestion_id", "action"],
+            },
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "add_content_source",
-            "description": "Add an RSS feed, VK group, or website as a content source for auto-posting.",
+            "description": "Add an RSS feed, JSON API, VK group, or website as a content source for auto-posting.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "url": {"type": "string", "description": "Source URL (RSS feed, VK group, website)"},
                     "source_type": {
                         "type": "string",
-                        "enum": ["rss", "vk_group", "web"],
+                        "enum": ["rss", "vk_group", "api", "web"],
                         "description": "Type of source. Agent should detect this from URL.",
-                        "default": "rss"
-                    }
+                        "default": "rss",
+                    },
                 },
-                "required": ["url"]
-            }
-        }
+                "required": ["url"],
+            },
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "list_content_sources",
             "description": "List all content sources (RSS, VK groups, websites).",
-            "parameters": {"type": "object", "properties": {}}
-        }
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
     {
         "type": "function",
@@ -185,12 +195,10 @@ ADMIN_TOOLS = [
             "description": "Remove a content source by ID.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "source_id": {"type": "integer", "description": "Source ID to remove"}
-                },
-                "required": ["source_id"]
-            }
-        }
+                "properties": {"source_id": {"type": "integer", "description": "Source ID to remove"}},
+                "required": ["source_id"],
+            },
+        },
     },
     {
         "type": "function",
@@ -199,12 +207,10 @@ ADMIN_TOOLS = [
             "description": "Send a message to all group members. Use when admin wants to broadcast/notify everyone.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "text": {"type": "string", "description": "Message text to send"}
-                },
-                "required": ["text"]
-            }
-        }
+                "properties": {"text": {"type": "string", "description": "Message text to send"}},
+                "required": ["text"],
+            },
+        },
     },
     {
         "type": "function",
@@ -215,11 +221,11 @@ ADMIN_TOOLS = [
                 "type": "object",
                 "properties": {
                     "key": {"type": "string", "description": "Setting key"},
-                    "value": {"type": "string", "description": "New value"}
+                    "value": {"type": "string", "description": "New value"},
                 },
-                "required": ["key", "value"]
-            }
-        }
+                "required": ["key", "value"],
+            },
+        },
     },
     {
         "type": "function",
@@ -232,11 +238,11 @@ ADMIN_TOOLS = [
                     "order_by": {
                         "type": "string",
                         "enum": ["xp", "reputation", "messages", "level"],
-                        "default": "xp"
+                        "default": "xp",
                     }
-                }
-            }
-        }
+                },
+            },
+        },
     },
     {
         "type": "function",
@@ -248,17 +254,17 @@ ADMIN_TOOLS = [
                 "properties": {
                     "enabled": {"type": "boolean", "description": "true to enable, false to disable"}
                 },
-                "required": ["enabled"]
-            }
-        }
+                "required": ["enabled"],
+            },
+        },
     },
     {
         "type": "function",
         "function": {
             "name": "refresh_ai",
             "description": "Re-scan the group and update AI personality/settings. Use when admin says to reconfigure, re-learn, or update AI.",
-            "parameters": {"type": "object", "properties": {}}
-        }
+            "parameters": {"type": "object", "properties": {}},
+        },
     },
     {
         "type": "function",
@@ -267,12 +273,10 @@ ADMIN_TOOLS = [
             "description": "Pin a post on the group wall.",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "post_id": {"type": "integer", "description": "VK post ID to pin"}
-                },
-                "required": ["post_id"]
-            }
-        }
+                "properties": {"post_id": {"type": "integer", "description": "VK post ID to pin"}},
+                "required": ["post_id"],
+            },
+        },
     },
     {
         "type": "function",
@@ -286,11 +290,14 @@ ADMIN_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "user_id": {"type": "integer", "description": "VK ID пользователя (число из vk.com/id… или из уведомления об эскалации)"}
+                    "user_id": {
+                        "type": "integer",
+                        "description": "VK ID пользователя (число из vk.com/id… или из уведомления об эскалации)",
+                    }
                 },
-                "required": ["user_id"]
-            }
-        }
+                "required": ["user_id"],
+            },
+        },
     },
 ]
 
@@ -359,43 +366,94 @@ USER_TOOLS = [
 
 # ─── Tool executors ──────────────────────────────────────────────────────────
 
+async def _preview(ctx, action, text, **extra):
+    import time
+    import secrets
+    from database.service import set_setting
+
+    if is_delivery_error(text) or len(text) > 3700:
+        return "Проверьте текст. Для большого поста откройте Mini App."
+    code = secrets.token_hex(4)
+    draft = dict(text=text, action=action, expires=time.time() + 600, admin=ctx.admin_vk_id, code=code, **extra)
+    await set_setting(ctx.group_id, "_draft", json.dumps(draft))
+    target = {"newsletter": "Рассылка участникам", "post": "Стена", "plan": "В очередь"}[action]
+    if extra.get("with_image"):
+        target += " (с тематической иллюстрацией)"
+    return f"{target} группы {ctx.group_id} {extra.get('at', '')}\n\n{text}\n\nДля отправки в течение 10 минут напишите «подтверждаю {code}»."
+
+
+async def confirm_draft(ctx, text):
+    import time
+    from core.operations import reserve, finish, digest, parse_future
+    from database.service import get_setting, schedule_once
+
+    draft = json.loads(await get_setting(ctx.group_id, "_draft", "{}"))
+    if (
+        draft.get("admin") != ctx.admin_vk_id
+        or draft.get("expires", 0) < time.time()
+        or text.strip().lower() != "подтверждаю " + draft.get("code", "")
+    ):
+        return "Нет подходящего черновика или истёк срок подтверждения."
+    key = digest([ctx.group_id, draft])
+    try:
+        if result := await reserve(key, ctx.group_id, draft):
+            return result.get("message", "Уже в очереди.")
+        if draft["action"] == "newsletter":
+            from tasks.newsletter import enqueue
+
+            result = await enqueue(ctx, draft["text"])
+            message = f"Рассылка #{result['newsletter_id']} в очереди."
+        elif draft["action"] == "plan":
+            await schedule_once(ctx.group_id, draft["text"], parse_future(draft["at"]), key, source="agent")
+            return "Пост запланирован."
+        else:
+            kwargs = {}
+            if draft.get("with_image"):
+                from core.images import find_and_upload_image
+
+                attachment = await find_and_upload_image(ctx.api, ctx.group_id, post_text=draft["text"])
+                if not attachment:
+                    message = "Не удалось прикрепить изображение. Публикация отменена."
+                    await finish(key, {"message": message})
+                    return message
+                kwargs["attachments"] = attachment
+            result = await ctx.api.wall.post(
+                owner_id=-ctx.group_id, message=draft["text"], guid=key[:32], **kwargs
+            )
+            if not result.post_id:
+                raise RuntimeError
+            message = f"Опубликовано https://vk.com/wall-{ctx.group_id}_{result.post_id}"
+            await finish(key, {"message": message})
+            from core.telegram import send_to_telegram
+
+            try:
+                await send_to_telegram(ctx.group_id, draft["text"], result.post_id)
+            except Exception:
+                logger.warning("Cross-post failed")
+            return message
+        await finish(key, {"message": message})
+        return message
+    except Exception:
+        return "Нет подтверждения операции. Проверьте очередь и VK."
+
+
 async def _exec_publish_post(ctx: GroupContext, args: dict) -> str:
     from core.ai_brain import generate_post
-    from core.telegram import send_to_telegram
 
-    topic = args.get("topic", "").strip()
-    post_text = await generate_post(group_id=ctx.group_id, topic=topic)
-
-    if not is_publishable(post_text):
-        return (
-            "Не удалось сгенерировать пост — нет ни темы, ни описания группы. "
-            "Напишите о чём писать (например: «напиши пост про новое обновление»)."
-        )
-
-    post_kwargs = {"owner_id": -ctx.group_id, "message": post_text}
-    if args.get("with_image", True):
-        try:
-            from core.images import find_and_upload_image
-            attachment = await find_and_upload_image(ctx.api, ctx.group_id, post_text=post_text)
-            if attachment:
-                post_kwargs["attachments"] = attachment
-        except Exception:
-            pass
-
-    try:
-        result = await ctx.api.wall.post(**post_kwargs)
-        vk_post_id = result.post_id if result else 0
-        await send_to_telegram(ctx.group_id, post_text, vk_post_id)
-        return f"Пост опубликован (ID: {vk_post_id}).\n\nТекст:\n{post_text[:300]}..."
-    except Exception as e:
-        return f"Ошибка публикации: {e}"
+    post_text = args.get("text", "")
+    if not post_text:
+        post_text = await generate_post(group_id=ctx.group_id, topic=args.get("topic", ""))
+        if not is_publishable(post_text):
+            return "Не удалось сгенерировать пост."
+    return await _preview(ctx, "post", post_text, with_image=args.get("with_image", False))
 
 
 async def _exec_write_article(ctx: GroupContext, args: dict) -> str:
     from core.content_writer import write_from_url
-    from core.telegram import send_to_telegram
 
     url = args["url"]
+    if not url.startswith(("https://", "http://")):
+        return "Укажите адрес статьи."
     instruction = args.get("instruction", "")
     text = await write_from_url(group_id=ctx.group_id, url=url, instruction=instruction)
 
@@ -404,26 +462,10 @@ async def _exec_write_article(ctx: GroupContext, args: dict) -> str:
             return text
         return "Не удалось написать статью — ИИ не ответил. Попробуйте позже."
 
-    post_kwargs = {"owner_id": -ctx.group_id, "message": text}
-    try:
-        from core.images import find_and_upload_image
-        attachment = await find_and_upload_image(ctx.api, ctx.group_id, post_text=text)
-        if attachment:
-            post_kwargs["attachments"] = attachment
-    except Exception:
-        pass
-
-    try:
-        result = await ctx.api.wall.post(**post_kwargs)
-        vk_post_id = result.post_id if result else 0
-        await send_to_telegram(ctx.group_id, text, vk_post_id)
-        return f"Статья опубликована (ID: {vk_post_id}).\n\n{text[:300]}..."
-    except Exception as e:
-        return f"Статья готова, но ошибка публикации: {e}\n\n{text[:500]}"
+    return await _preview(ctx, "post", text)
 
 
 async def _exec_schedule_post(ctx: GroupContext, args: dict) -> str:
-    from database.service import create_scheduled_post
     from core.ai_brain import generate_post
 
     text = args["text"]
@@ -435,16 +477,22 @@ async def _exec_schedule_post(ctx: GroupContext, args: dict) -> str:
             return "Не удалось сгенерировать пост — ИИ не ответил. Попробуйте позже."
 
     try:
-        h, m = map(int, time_str.split(":"))
-        now = datetime.now(timezone.utc)
-        scheduled = now.replace(hour=h, minute=m, second=0, microsecond=0)
-        if scheduled <= now:
-            scheduled += timedelta(days=1)
-    except ValueError:
-        return "Не удалось разобрать время. Формат: ЧЧ:ММ"
+        if "T" in time_str:
+            from core.operations import parse_future
 
-    post = await create_scheduled_post(ctx.group_id, text, scheduled, source="agent")
-    return f"Пост запланирован на {scheduled.strftime('%d.%m %H:%M')} UTC (ID: {post.id})"
+            scheduled = parse_future(time_str)
+        else:
+            from zoneinfo import ZoneInfo
+
+            h, m = map(int, time_str.split(":"))
+            now = datetime.now(ZoneInfo("Europe/Moscow"))
+            scheduled = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if scheduled <= now:
+                scheduled += timedelta(days=1)
+    except ValueError:
+        return "Проверьте время. Укажите ЧЧ:ММ по Москве или будущую дату с часовым поясом."
+
+    return await _preview(ctx, "plan", text, at=scheduled.isoformat())
 
 
 def _is_group_auth_denied(e: Exception) -> bool:
@@ -546,62 +594,20 @@ async def _exec_get_suggestions(ctx: GroupContext, args: dict) -> str:
     if not posts:
         return "Нет предложенных постов."
     lines = []
+    from handlers.suggestions import preview
     for p in posts:
-        lines.append(f"#{p.id} от vk.com/id{p.from_vk_id}: {p.text[:100]}...")
+        lines.append(f"#{p.id} от vk.com/id{p.from_vk_id}: {preview(p)}")
     return "\n".join(lines)
 
 
 async def _exec_review_suggestion(ctx: GroupContext, args: dict) -> str:
-    from database.service import (
-        get_suggestion, review_suggestion, claim_suggestion, release_suggestion,
+    from handlers.suggestions import review
+
+    action = args.get("action")
+    result = await review(
+        ctx, args["suggestion_id"], "approve" if action == "accept" else action, args.get("reason", "")
     )
-    from core.telegram import send_to_telegram
-
-    sid = args["suggestion_id"]
-    action = args["action"]
-    reason = args.get("reason", "")
-
-    suggestion = await get_suggestion(sid)
-    if not suggestion or suggestion.group_id != ctx.group_id:
-        return "Предложение не найдено."
-    if suggestion.status != "pending":
-        return f"Предложение уже обработано ({suggestion.status})."
-
-    if action == "accept":
-        if not await claim_suggestion(sid, ctx.group_id):
-            return f"Предложение #{sid} уже обрабатывается."
-        try:
-            result = await ctx.api.wall.post(owner_id=-ctx.group_id, message=suggestion.text)
-        except Exception as e:
-            await release_suggestion(sid, ctx.group_id)
-            return f"Ошибка публикации: {e}"
-        vk_post_id = result.post_id if result else 0
-        await review_suggestion(sid, ctx.group_id, "published", ctx.admin_vk_id)
-        try:
-            await send_to_telegram(ctx.group_id, suggestion.text, vk_post_id)
-        except Exception as e:
-            logger.warning(f"Telegram cross-post of suggestion #{sid} failed: {e}")
-        try:
-            await ctx.api.messages.send(
-                user_id=suggestion.from_vk_id,
-                message=f"Ваше предложение #{sid} опубликовано!",
-                random_id=0,
-            )
-        except Exception:
-            pass
-        return f"Предложение #{sid} опубликовано."
-    else:
-        await review_suggestion(sid, ctx.group_id, "rejected", ctx.admin_vk_id, reason)
-        try:
-            msg = f"Ваше предложение #{sid} отклонено."
-            if reason:
-                msg += f" Причина: {reason}"
-            await ctx.api.messages.send(
-                user_id=suggestion.from_vk_id, message=msg, random_id=0,
-            )
-        except Exception:
-            pass
-        return f"Предложение #{sid} отклонено."
+    return result.get("message") or result["error"]
 
 
 async def _exec_add_content_source(ctx: GroupContext, args: dict) -> str:
@@ -624,8 +630,10 @@ async def _exec_list_content_sources(ctx: GroupContext, args: dict) -> str:
         return "Нет активных источников контента."
     lines = []
     for s in sources:
-        fetched = s.last_fetched_at.strftime("%d.%m %H:%M") if s.last_fetched_at else "никогда"
-        lines.append(f"#{s.id} [{s.source_type}] {s.source_url} (парсинг: {fetched})")
+        fetched = s.last_success_at.strftime("%d.%m %H:%M") if s.last_success_at else "никогда"
+        lines.append(
+            f"#{s.id} [{s.source_type}] {s.source_url} (результат {s.last_result}, последняя загрузка {fetched})"
+        )
     return "\n".join(lines)
 
 
@@ -638,83 +646,49 @@ async def _exec_remove_content_source(ctx: GroupContext, args: dict) -> str:
 
 
 async def _exec_send_newsletter(ctx: GroupContext, args: dict) -> str:
-    import asyncio
-    from database.service import (
-        create_newsletter, update_newsletter_progress,
-        get_setting, set_setting,
-    )
-
-    text = args["text"]
-    if not text or len(text.strip()) < 10:
-        return "Текст рассылки слишком короткий — рассылка не запущена."
-
-    # Daily cap: 1 newsletter / 24h to prevent runaway LLM or accidental triggers
-    last_sent_str = await get_setting(ctx.group_id, "_last_newsletter_at", "")
-    if last_sent_str:
-        try:
-            last_sent = datetime.fromisoformat(last_sent_str)
-            hours_since = (datetime.now(timezone.utc) - last_sent).total_seconds() / 3600
-            if hours_since < 24:
-                remaining = 24 - hours_since
-                return (
-                    f"Рассылка уже отправлялась сегодня (лимит 1 раз в 24ч). "
-                    f"Следующая будет доступна через {remaining:.1f} ч."
-                )
-        except ValueError:
-            pass
-
-    try:
-        members_resp = await ctx.api.groups.get_members(group_id=ctx.group_id, count=0)
-        total = members_resp.count if members_resp else 0
-    except Exception as e:
-        return f"Не удалось получить участников: {e}"
-
-    if total == 0:
-        return "В группе нет участников."
-
-    nl = await create_newsletter(ctx.group_id, text, ctx.admin_vk_id, total)
-    await set_setting(ctx.group_id, "_last_newsletter_at", datetime.now(timezone.utc).isoformat())
-
-    async def _send():
-        sent = 0
-        offset = 0
-        try:
-            while offset < total:
-                members_resp = await ctx.api.groups.get_members(
-                    group_id=ctx.group_id, offset=offset, count=200,
-                )
-                if not members_resp or not members_resp.items:
-                    break
-                for uid in members_resp.items:
-                    try:
-                        await ctx.api.messages.send(user_id=uid, message=text, random_id=0)
-                        sent += 1
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.05)
-                offset += 200
-                await update_newsletter_progress(nl.id, sent)
-            await update_newsletter_progress(nl.id, sent, status="sent")
-        except Exception as e:
-            logger.error(f"Newsletter #{nl.id} failed: {e}")
-            await update_newsletter_progress(nl.id, sent, status="failed")
-
-    asyncio.create_task(_send())
-    return f"Рассылка запущена для {total} участников."
+    return await _preview(ctx, "newsletter", args["text"])
 
 
 # Keys the admin may change via natural language. Internal/control keys
 # (anything starting with "_", onboarding_*, confirmation/secret) are NOT here,
 # so a hallucinated tool call can't corrupt bot state.
 _SETTABLE_KEYS = {
-    "moderation_level", "autopost_enabled", "autopost_interval_hours",
-    "welcome_ai", "welcome_message", "gamification_enabled", "reply_to_comments",
-    "ai_tone", "ai_system_prompt", "ai_moderation_rules", "ai_content_topics",
-    "ai_group_description", "active_model", "banned_words",
-    "xp_per_like", "xp_per_repost", "xp_cooldown_sec",
+    "moderation_level",
+    "autopost_enabled",
+    "autopost_interval_hours",
+    "welcome_ai",
+    "welcome_message",
+    "gamification_enabled",
+    "reply_to_comments",
+    "ai_tone",
+    "ai_system_prompt",
+    "ai_moderation_rules",
+    "ai_content_topics",
+    "group_description",
+    "ai_faq",
+    "content_verbatim",
+    "content_max_age_days",
+    "active_model",
+    "banned_words",
+    "xp_per_like",
+    "xp_per_repost",
+    "xp_cooldown_sec",
 }
-_BOOL_SETTING_KEYS = {"autopost_enabled", "welcome_ai", "gamification_enabled", "reply_to_comments"}
-_INT_SETTING_KEYS = {"moderation_level", "autopost_interval_hours", "xp_per_like", "xp_per_repost", "xp_cooldown_sec"}
+_BOOL_SETTING_KEYS = {
+    "content_verbatim",
+    "autopost_enabled",
+    "welcome_ai",
+    "gamification_enabled",
+    "reply_to_comments",
+}
+_INT_SETTING_KEYS = {
+    "content_max_age_days",
+    "moderation_level",
+    "autopost_interval_hours",
+    "xp_per_like",
+    "xp_per_repost",
+    "xp_cooldown_sec",
+}
 _TRUE_WORDS = {"true", "да", "вкл", "включить", "on", "1", "yes"}
 _FALSE_WORDS = {"false", "нет", "выкл", "выключить", "off", "0", "no"}
 
@@ -747,6 +721,11 @@ async def _exec_change_setting(ctx: GroupContext, args: dict) -> str:
         iv = max(1, min(5, iv)) if key == "moderation_level" else max(0, iv)
         value = str(iv)
 
+    if len(value) > 4000 or (
+        key in ("content_max_age_days", "autopost_interval_hours")
+        and not (1 if key == "autopost_interval_hours" else 0) <= int(value) <= 720
+    ):
+        return "Проверьте значение."
     await set_setting(ctx.group_id, key, value)
     return f"Настройка обновлена: {key} = {value}"
 
@@ -825,14 +804,16 @@ async def _exec_get_profile(ctx: GroupContext, args: dict, user_id: int = 0) -> 
     if stats.is_vip:
         expires = stats.vip_expires.strftime("%d.%m.%Y") if stats.vip_expires else "Навсегда"
         vip_status = f"VIP (до {expires})"
-    requests_left = "Безлимит" if stats.is_vip else max(0, 10 - stats.daily_requests)
+    from database.service import profile_details
+
+    _, requests_left = await profile_details(stats)
 
     return (
         f"Статус: {vip_status}\n"
         f"Уровень: {stats.level} | XP: {stats.xp}\n"
         f"Репутация: {stats.reputation}\n"
         f"Баланс: {stats.balance} коинов\n"
-        f"ИИ-запросов сегодня: {requests_left}"
+        f"Осталось ИИ-запросов сегодня: {requests_left}"
     )
 
 
@@ -1000,6 +981,8 @@ async def _build_system_prompt(ctx: GroupContext, is_admin: bool) -> str:
             "Общайся на русском языке, дружелюбно и по делу.\n"
             "У тебя есть инструменты для публикации, модерации, аналитики и настроек.\n"
             "Если пользователь просит что-то сделать — используй нужный инструмент.\n"
+            "Передавай готовый текст поста дословно в text. Поле topic служит для генерации. "
+            "Пост, статья, расписание и рассылка требуют подтверждения. Не объявляй отправку до результата.\n"
             "Если просто общается — отвечай как умный помощник.\n"
             "Если админ пишет «продолжай с <id>» или «верни бота пользователю» — resume_bot.\n"
             "Не показывай технические детали (IDs, JSON). Говори человеческим языком.\n"
@@ -1032,6 +1015,7 @@ async def run_agent(
     user_id: int,
     text: str,
     is_admin: bool = False,
+    peer_id=None,
 ) -> str:
     """Main agent entry point. Handles any message via LLM + tool calling."""
     from database.service import (
@@ -1039,6 +1023,11 @@ async def run_agent(
         check_and_increment_limit,
     )
 
+    chat = peer_id is not None and peer_id != user_id
+    if chat:
+        is_admin = False
+    if is_admin and text.lower().startswith("подтверждаю "):
+        return await confirm_draft(ctx, text)
     # Rate limit for non-admin users. daily_msg_limit=0 → «живой админ»,
     # отвечаем на всё без ограничений.
     if not is_admin:
@@ -1064,7 +1053,9 @@ async def run_agent(
             tools = [t for t in tools if t["function"]["name"] not in ("horoscope", "who_am_i")]
 
     # Load conversation history
-    history = await get_user_history(ctx.group_id, user_id)
+    if chat:
+        tools = [t for t in tools if t["function"]["name"] in ("horoscope", "call_admin")]
+    history = [] if chat else await get_user_history(ctx.group_id, user_id)
     messages = [{"role": "system", "content": system_prompt}]
     messages.extend(history[-10:])  # Last 10 exchanges
     messages.append({"role": "user", "content": text})
@@ -1102,7 +1093,8 @@ async def run_agent(
         # Save to history
         history.append({"role": "user", "content": text})
         history.append({"role": "assistant", "content": reply})
-        await save_user_history(ctx.group_id, user_id, history)
+        if not chat:
+            await save_user_history(ctx.group_id, user_id, history)
         return reply
 
     # Whitelist of tools this role may run. We send only role-appropriate tools
@@ -1119,6 +1111,11 @@ async def run_agent(
         except json.JSONDecodeError:
             fn_args = {}
 
+        if (
+            fn_name in {"publish_post", "schedule_post", "write_article", "send_newsletter"}
+            and len(msg.tool_calls) > 1
+        ):
+            return "Для подтверждения отправки запросите один черновик за раз."
         if fn_name not in allowed:
             logger.warning(
                 f"Tool {fn_name!r} not allowed for user {user_id} (admin={is_admin})"
@@ -1140,13 +1137,19 @@ async def run_agent(
             continue
 
         try:
+            if fn_name == "call_admin":
+                from core.escalation import escalate_to_admin
+
+                return await escalate_to_admin(
+                    ctx, user_id, fn_args.get("reason", text), fn_args.get("urgency", "normal"), peer_id=peer_id
+                )
             if fn_name in _USER_ID_TOOLS:
                 result = await executor(ctx, fn_args, user_id=user_id)
             else:
                 result = await executor(ctx, fn_args)
         except Exception as e:
             logger.error(f"Tool {fn_name} failed: {e}")
-            result = f"Ошибка выполнения: {e}"
+            result = "Ошибка выполнения действия."
 
         tool_results.append({
             "tool_call_id": tool_call.id,
@@ -1154,26 +1157,9 @@ async def run_agent(
             "content": result,
         })
 
-    # Send tool results back to LLM for final response
-    followup_messages = messages + [
-        msg.model_dump(),
-        *tool_results,
-    ]
-
-    try:
-        followup = await client.chat.completions.create(
-            model=model,
-            messages=followup_messages,
-            extra_headers={
-                "HTTP-Referer": "https://github.com/vk-ai-admin",
-                "X-Title": "VK AI Admin Bot",
-            },
-        )
-        reply = followup.choices[0].message.content or "Готово."
-    except Exception as e:
-        logger.error(f"Agent followup failed: {e}")
-        # Fallback: return raw tool results
-        reply = "\n".join(tr["content"] for tr in tool_results)
+    reply = "\n".join(tr["content"] for tr in tool_results)
+    if chat:
+        return reply
 
     # Save to history (simplified — just user message and final reply)
     history.append({"role": "user", "content": text})

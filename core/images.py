@@ -51,7 +51,7 @@ async def _search_pexels(query: str) -> bytes | None:
             data = resp.json()
             photos = data.get("photos", [])
             if not photos:
-                logger.info(f"Pexels: no results for '{query}'")
+                logger.info("Pexels: no results")
                 return None
 
             # Pick a random photo from results
@@ -61,13 +61,15 @@ async def _search_pexels(query: str) -> bytes | None:
                 return None
 
             # Download the image
-            img_resp = await client.get(image_url)
+            from core.web_reader import safe_get
+
+            img_resp = await safe_get(image_url, public_only=True)
             if img_resp.status_code == 200 and len(img_resp.content) > 5000:
-                logger.info(f"Pexels image fetched for '{query}': {len(img_resp.content)} bytes")
+                logger.info(f"Pexels image fetched: {len(img_resp.content)} bytes")
                 return img_resp.content
 
     except Exception as e:
-        logger.warning(f"Pexels search failed for '{query}': {e}")
+        logger.warning(f"Pexels search failed: {type(e).__name__}")
     return None
 
 
@@ -101,7 +103,7 @@ async def download_image_from_url(url: str) -> bytes | None:
             if "image" in content_type or ext in ("jpg", "jpeg", "png", "webp", "gif"):
                 return resp.content
     except Exception as e:
-        logger.warning(f"Image download failed {url}: {e}")
+        logger.warning(f"Image download failed: {type(e).__name__}")
     return None
 
 
@@ -150,7 +152,7 @@ async def upload_photo_to_vk(api, group_id: int, image_bytes: bytes) -> str | No
         if admin:
             await admin_key.report_admin_key_failure(group_id, e)
         hint = "" if admin else " (личный ключ админа не подключён)"
-        logger.error(f"VK photo upload failed for group {group_id}: {e}{hint}")
+        logger.error(f"VK photo upload failed for group {group_id}: {type(e).__name__}{hint}")
         return None
 
 

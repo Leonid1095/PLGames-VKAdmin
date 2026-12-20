@@ -180,6 +180,7 @@ def _group_ctx():
 
 
 async def test_agent_bans_and_pins_with_admin_key(db, admin_api):
+    await create_group(GID, "Test", encrypt_token("t"), ADMIN)
     done = []
 
     async def record(name):

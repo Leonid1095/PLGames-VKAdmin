@@ -28,7 +28,7 @@ from vkbottle import API
 from core import vk_read
 from core.config import settings
 from core.crypto import decrypt_token, encrypt_token
-from database.service import get_all_active_groups, get_setting, set_setting
+from database.service import get_all_active_groups, get_setting, set_setting, set_many_settings
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +45,21 @@ _ALL_KEYS = (TOKEN_KEY, REFRESH_KEY, DEVICE_KEY, EXPIRES_KEY, USER_ID_KEY,
              NAME_KEY, ERROR_KEY, ALERTED_KEY, REMINDED_KEY)
 
 VKID_TOKEN_URL = "https://id.vk.ru/oauth2/auth"
-MINIAPP_URL = f"https://vk.com/app{settings.VK_MINIAPP_ID}"
-ADMIN_KEY_HINT = f"подключите личный ключ: {MINIAPP_URL} → «🔑 Личный ключ админа» → «Подключить»"
+MINIAPP_URL = (
+    f"https://vk.com/app{settings.VK_MINIAPP_ID}"
+    if settings.VK_MINIAPP_ID
+    else settings.BASE_URL.rstrip("/") + "/dashboard"
+)
+ADMIN_KEY_HINT = (
+    f"подключите личный ключ: {MINIAPP_URL} → «🔑 Личный ключ админа» → «Подключить»"
+    if settings.VK_MINIAPP_ID else f"подключите личный ключ в панели {MINIAPP_URL} → «Ключи и доступы»"
+)
 _AUTH_FAILED = 5  # VK: User authorization failed — ключ отозван или истёк
 _REFRESH_MARGIN = 300  # продлеваем за 5 минут до конца часа
 _DEAD_REFRESH = {"invalid_grant", "invalid_token", "access_denied", "invalid_client"}
 _refresh_lock = asyncio.Lock()
+_binding_lock = asyncio.Lock()
+_alert_lock = asyncio.Lock()
 
 
 class AdminKeyError(Exception):
@@ -144,14 +153,19 @@ async def _notify_admin(group_id: int, text: str) -> bool:
     return await notify_group_admins(group_id, text)
 
 
-async def _store(group_ids: list[int], tokens: TokenSet) -> None:
+async def _store(group_ids: list[int], tokens: TokenSet, **metadata) -> None:
     access, refresh = encrypt_token(tokens.access_token), encrypt_token(tokens.refresh_token)
     expires_at = str(int(time.time()) + tokens.expires_in)
-    for gid in group_ids:
-        await set_setting(gid, TOKEN_KEY, access)
-        await set_setting(gid, REFRESH_KEY, refresh)
-        await set_setting(gid, DEVICE_KEY, tokens.device_id)
-        await set_setting(gid, EXPIRES_KEY, expires_at)
+    values = {
+        TOKEN_KEY: access,
+        REFRESH_KEY: refresh,
+        DEVICE_KEY: tokens.device_id,
+        EXPIRES_KEY: expires_at,
+        ERROR_KEY: "",
+        ALERTED_KEY: "",
+        **metadata,
+    }
+    await set_many_settings({gid: values for gid in group_ids})
 
 
 # Безопасные методы на чтение: какие из них VK пускает с этим ключом.
@@ -179,7 +193,6 @@ async def _probe(token: str) -> str:
 
 
 REQUIRED_RIGHTS = {"wall": "Стена", "photos": "Фотографии", "groups": "Сообщества"}
-NO_EXPIRY = 10 * 365 * 24 * 3600  # ключ без срока (мини-приложение): живёт, пока VK не скажет «5»
 
 
 def missing_rights(scope: str) -> list[str]:
@@ -191,10 +204,17 @@ def missing_rights(scope: str) -> list[str]:
     return [name for key, name in REQUIRED_RIGHTS.items() if key not in granted]
 
 
-async def connect_admin_key(tokens: TokenSet, expected_user_id: int | None = None) -> list[tuple[int, str]]:
+async def connect_admin_key(
+    tokens: TokenSet, expected_user_id: int | None = None, *, renew_only=False, selected=None, preview=False
+) -> list[tuple[int, str]]:
     """Сохранить ключ для наших групп, где VK подтверждает админство владельца
     ключа. Возвращает [(group_id, name)]; ни одной — AdminKeyError.
     expected_user_id — кто вошёл (мини-приложение): чужой ключ не принимаем."""
+    # Do not let a delayed renewal supersede a later manual connection.
+    previous = {}
+    if renew_only:
+        for gid, _, _ in await _renewable_groups(expected_user_id):
+            previous[gid] = await get_setting(gid, TOKEN_KEY)
     method = "users.get"
     try:
         users = await _vk(tokens.access_token, method)  # владелец ключа, а не чей-то id из URL
@@ -213,6 +233,8 @@ async def connect_admin_key(tokens: TokenSet, expected_user_id: int | None = Non
                             f"(id{expected_user_id}). Войдите в VK своим аккаунтом и повторите.")
 
     ours = [g for g in await get_all_active_groups() if g.group_id in admin_of]
+    if selected is not None:
+        ours = [g for g in ours if g.group_id in selected]
     if not ours:
         raise AdminKeyError(
             "VK не подтвердил, что этот аккаунт — администратор подключённых групп. "
@@ -220,21 +242,33 @@ async def connect_admin_key(tokens: TokenSet, expected_user_id: int | None = Non
         )
 
     name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
-    async with _refresh_lock:
-        await _store([g.group_id for g in ours], tokens)
-        for g in ours:
-            await set_setting(g.group_id, USER_ID_KEY, str(user_id))
-            await set_setting(g.group_id, NAME_KEY, name)
-            await set_setting(g.group_id, ERROR_KEY, "")
-            await set_setting(g.group_id, ALERTED_KEY, "")
+    if preview:
+        return [(g.group_id, g.group_name) for g in ours]
+    async with _binding_lock:
+        if renew_only:
+            ours = [
+                g
+                for g in ours
+                if await get_setting(g.group_id, USER_ID_KEY) == str(user_id)
+                and previous.get(g.group_id)
+                and previous[g.group_id] == await get_setting(g.group_id, TOKEN_KEY)
+                and not await self_refreshing(g.group_id)
+            ]
+            if not ours:
+                raise AdminKeyError("Нет действующей привязки для продления.")
+        await _store(
+            [g.group_id for g in ours],
+            tokens,
+            **{USER_ID_KEY: str(user_id), NAME_KEY: name, "admin_key_scope": tokens.scope},
+        )
     logger.info(f"Admin key connected: user={user_id} groups={[g.group_id for g in ours]} "
                 f"scope={tokens.scope!r}")
     return [(g.group_id, g.group_name) for g in ours]
 
 
 async def disconnect_admin_key(group_id: int) -> None:
-    for key in _ALL_KEYS:
-        await set_setting(group_id, key, "")
+    async with _binding_lock:
+        await set_many_settings({group_id: dict.fromkeys((*_ALL_KEYS, "admin_key_scope"), "")})
     logger.info(f"Admin key disconnected for group {group_id}")
 
 
@@ -255,6 +289,8 @@ async def admin_token(group_id: int) -> str:
 
 
 async def _groups_of(user_id: str) -> list[int]:
+    if not user_id or not user_id.isdigit() or int(user_id) <= 0:
+        return []
     return [g.group_id for g in await get_all_active_groups()
             if await get_setting(g.group_id, USER_ID_KEY, "") == user_id]
 
@@ -269,57 +305,50 @@ async def _expires_at(group_id: int) -> float:
 async def fresh_token(group_id: int) -> str:
     """Живой ключ (при необходимости продлённый) или "" — нет, умер или VK ID
     не ответил, а старый уже истёк."""
-    if await get_setting(group_id, ERROR_KEY, ""):
-        return ""
-    access = await admin_token(group_id)
-    if not access:
-        return ""
-    if await _expires_at(group_id) - time.time() > _REFRESH_MARGIN:
-        return access
-
     async with _refresh_lock:
-        # Пока ждали замок, пару мог продлить другой вызов.
-        access = await admin_token(group_id)
-        if await get_setting(group_id, ERROR_KEY, "") or not access:
-            return ""
-        expires_at = await _expires_at(group_id)
-        if expires_at - time.time() > _REFRESH_MARGIN:
-            return access
-        still_valid = access if expires_at > time.time() else ""
-
-        refresh = await _decrypted(group_id, REFRESH_KEY)
-        device_id = await get_setting(group_id, DEVICE_KEY, "")
-        if not refresh:
-            return still_valid
+        async with _binding_lock:
+            user_id = await get_setting(group_id, USER_ID_KEY)
+            access = await admin_token(group_id)
+            if not user_id or not access or await get_setting(group_id, ERROR_KEY):
+                return ""
+            remaining = await _expires_at(group_id) - time.time()
+            still_valid = access if remaining > 0 else ""
+            refresh = await _decrypted(group_id, REFRESH_KEY)
+            if not refresh or remaining > _REFRESH_MARGIN:
+                return still_valid
+            device_id = await get_setting(group_id, DEVICE_KEY)
+            version = await get_setting(group_id, TOKEN_KEY)
         try:
             data = await _vkid(
-                grant_type="refresh_token", refresh_token=refresh, device_id=device_id,
-                client_id=settings.VK_APP_ID, state=secrets.token_urlsafe(32),
+                grant_type="refresh_token",
+                refresh_token=refresh,
+                device_id=device_id,
+                client_id=settings.VK_APP_ID,
+                state=secrets.token_urlsafe(32),
             )
-        except _TransientError as e:
-            logger.warning(f"Admin key refresh for group {group_id} failed, retry later: {e}")
-            return still_valid
-
-        user_id = await get_setting(group_id, USER_ID_KEY, "")
-        groups = await _groups_of(user_id) or [group_id]
-        if data.get("access_token") and data.get("refresh_token"):
-            tokens = _token_set(data, device_id)
-            await _store(groups, tokens)
-            logger.info(f"Admin key refreshed: user={user_id} groups={groups}")
-            return tokens.access_token
-
-        error = str(data.get("error", ""))
-        if error in _DEAD_REFRESH:
-            reason = f"VK ID не продлил ключ: {error} ({data.get('error_description', '')})"
-            for gid in groups:
-                await set_setting(gid, ERROR_KEY, reason[:300])
-            dead_found_in = group_id
-        else:
-            logger.warning(f"Admin key refresh for group {group_id}: {error or data!r}, retry later")
-            return still_valid
-
-    logger.warning(f"Admin key for groups {groups} is dead: {reason}")
-    await _alert_dead(dead_found_in)
+        except _TransientError:
+            data = {}
+        async with _binding_lock:
+            groups = [
+                gid
+                for gid in await _groups_of(user_id)
+                if await get_setting(gid, TOKEN_KEY) == version
+                and await _decrypted(gid, REFRESH_KEY) == refresh
+            ]
+            if not groups:
+                return ""
+            if data.get("access_token") and data.get("refresh_token"):
+                tokens = _token_set(data, device_id)
+                if tokens.user_id and str(tokens.user_id) != user_id:
+                    return ""
+                await _store(groups, tokens)
+                return tokens.access_token if group_id in groups else ""
+            error = str(data.get("error", ""))
+            if error not in _DEAD_REFRESH:
+                logger.warning("Admin key refresh incomplete for group %s", group_id)
+                return still_valid if group_id in groups else ""
+            await set_many_settings({gid: {ERROR_KEY: f"VK ID не продлил ключ: {error}"} for gid in groups})
+    await _alert_dead(groups[0])
     return ""
 
 
@@ -330,17 +359,29 @@ async def get_admin_api(group_id: int) -> API | None:
 
 
 async def _alert_dead(group_id: int) -> None:
-    if await get_setting(group_id, ALERTED_KEY, ""):
+    async with _alert_lock:
+        await _notify_dead(group_id)
+
+
+async def _notify_dead(group_id):
+    version = await get_setting(group_id, TOKEN_KEY)
+    if (
+        not version
+        or not await get_setting(group_id, ERROR_KEY)
+        or await get_setting(group_id, ALERTED_KEY, "")
+    ):
         return
     delivered = await _notify_admin(
         group_id,
         "🔑 Личный ключ админа больше не работает (VK: авторизация не прошла — "
         "сменили пароль или отозвали доступ). Фото к постам, удаление нарушений "
         "и баны снова только вручную.\n"
-        f"Чтобы вернуть: {MINIAPP_URL} → «🔑 Личный ключ админа» → «Подключить».",
+        f"Чтобы вернуть доступ, {ADMIN_KEY_HINT}.",
     )
     if delivered:
-        await set_setting(group_id, ALERTED_KEY, "1")
+        async with _binding_lock:
+            if await get_setting(group_id, TOKEN_KEY) == version:
+                await set_setting(group_id, ALERTED_KEY, "1")
 
 
 async def report_admin_key_failure(group_id: int, e: Exception) -> None:
@@ -348,8 +389,10 @@ async def report_admin_key_failure(group_id: int, e: Exception) -> None:
     один раз пишем менеджерам; прочие ошибки — про конкретное действие."""
     if getattr(e, "code", None) != _AUTH_FAILED:
         return
-    await set_setting(group_id, ERROR_KEY, str(e)[:300])
-    logger.warning(f"Admin key for group {group_id} is dead: {e}")
+    async with _binding_lock:
+        if not await admin_token(group_id):
+            return
+        await set_setting(group_id, ERROR_KEY, "VK: ошибка авторизации 5")
     await _alert_dead(group_id)
 
 
@@ -398,8 +441,7 @@ async def _send_dm(group_id: int, user_id: int, text: str) -> bool:
     if not ctx:
         return False
     try:
-        await ctx.api.messages.send(user_id=user_id, message=text, random_id=0)
-        return True
+        return bool(await ctx.api.messages.send(user_id=user_id, message=text, random_id=0))
     except Exception as e:
         logger.warning(f"Admin key reminder to {user_id} via group {group_id} failed: {e}")
         return False
@@ -424,6 +466,8 @@ async def remind_expiring_keys() -> int:
         text = (f"🔑 Личный ключ админа {state}: VK выдаёт его на сутки. "
                 f"Откройте {MINIAPP_URL} — бот продлит его сам (или нажмите «🔑 → Подключить»). "
                 "Без ключа фото к постам, удаление нарушений и баны — снова вручную.")
+        if not settings.VK_MINIAPP_ID:
+            text = f"Личный ключ {state}. Переподключите его в панели {MINIAPP_URL}."
         if await _send_dm(items[0][0], int(owner), text):
             for gid, e in items:
                 await set_setting(gid, REMINDED_KEY, str(int(e)))

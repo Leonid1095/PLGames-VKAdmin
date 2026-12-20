@@ -44,9 +44,9 @@ async def _send_key(uid=ADMIN, **form):
     token = create_miniapp_token(uid, 0)
     async with _client() as c:
         return await c.post(
-            f"/miniapp/admin-key?token={token}",
-            data={"access_token": "user-token", "scope": "wall,photos,groups", **form},
-            headers={"X-Requested-With": "XMLHttpRequest"},
+            "/miniapp/admin-key",
+            data={"selected": str(GID), "access_token": "user-token", "scope": "wall,photos,groups", **form},
+            headers={"Authorization": "Bearer " + token, "X-Requested-With": "XMLHttpRequest"},
         )
 
 
@@ -58,7 +58,7 @@ async def group(db):
 async def test_start_page_offers_personal_key_button(group):
     token = create_miniapp_token(ADMIN, 0)
     async with _client() as c:
-        html = (await c.get(f"/miniapp?token={token}")).text
+        html = (await c.get("/miniapp", headers={"Authorization": "Bearer " + token})).text
 
     assert "connectAdminKey(" in html
     assert "VKWebAppGetAuthToken" in html
@@ -121,7 +121,7 @@ async def test_coadmin_connects_own_key(group, monkeypatch):
 async def test_admin_without_own_groups_sees_key_card(group):
     token = create_miniapp_token(COADMIN, 0)
     async with _client() as c:
-        html = (await c.get(f"/miniapp?token={token}")).text
+        html = (await c.get("/miniapp", headers={"Authorization": "Bearer " + token})).text
 
     assert "connectAdminKey(" in html
 
@@ -129,7 +129,7 @@ async def test_admin_without_own_groups_sees_key_card(group):
 async def _page_for(uid):
     token = create_miniapp_token(uid, 0)
     async with _client() as c:
-        return (await c.get(f"/miniapp?token={token}")).text
+        return (await c.get("/miniapp", headers={"Authorization": "Bearer " + token})).text
 
 
 async def test_start_page_renews_expiring_key_by_itself(group):

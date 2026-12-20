@@ -28,6 +28,8 @@ async def setup_group_ai(group_id: int, access_token: str) -> bool:
     recent_posts = await _fetch_recent_posts(group_id)
 
     # 3. Build analysis prompt
+    if manual := await get_setting(group_id, "group_description"):
+        group_info["description"] = manual
     analysis = _build_analysis_text(group_info, recent_posts)
 
     # 4. Generate AI settings via LLM
@@ -58,12 +60,12 @@ async def refresh_site_knowledge(group_id: int, site_url: str) -> bool:
     добираем контент со страниц из sitemap.xml (обычно SEO-лендинги).
     """
     import re as _re
-    from core.web_reader import read_url, is_safe_public_url, safe_get
+    from core.web_reader import read_url, safe_get
 
     url = site_url.strip().rstrip("/")
     if url and not url.startswith(("http://", "https://")):
         url = "https://" + url
-    if not url or not is_safe_public_url(url):
+    if not url:
         return False
 
     chunks: list[str] = []
@@ -74,7 +76,7 @@ async def refresh_site_knowledge(group_id: int, site_url: str) -> bool:
             if len(text) > 100:
                 chunks.append(text)
         except Exception as e:
-            logger.debug(f"[SETUP] Site page fetch failed {page_url}: {e}")
+            logger.debug(f"[SETUP] Site page fetch failed: {type(e).__name__}")
 
     await _try_page(url)
 
@@ -84,14 +86,13 @@ async def refresh_site_knowledge(group_id: int, site_url: str) -> bool:
             locs = _re.findall(r"<loc>([^<]+)</loc>", resp.text)
             # Служебные страницы знаний не добавляют.
             skip = ("terms", "privacy", "sitemap")
-            pages = [l for l in locs if l.rstrip("/") != url and not any(s in l for s in skip)]
+            pages = [link for link in locs if link.rstrip("/") != url and not any(s in link for s in skip)]
             for page in pages[:4]:
-                if is_safe_public_url(page):
-                    await _try_page(page)
+                await _try_page(page)
                 if sum(len(c) for c in chunks) > 3000:
                     break
         except Exception as e:
-            logger.debug(f"[SETUP] Sitemap fetch failed for {url}: {e}")
+            logger.debug(f"[SETUP] Sitemap fetch failed: {type(e).__name__}")
 
     combined = "\n\n".join(chunks).strip()
     if len(combined) < 100:
@@ -222,5 +223,5 @@ async def _generate_ai_settings(analysis: str, group_id: int) -> dict | None:
         return {k: str(v) for k, v in settings.items() if k in required}
 
     except (json.JSONDecodeError, ValueError) as e:
-        logger.error(f"[SETUP] Failed to parse AI settings JSON: {e}\nRaw: {result[:500]}")
+        logger.error(f"[SETUP] Failed to parse AI settings JSON: {type(e).__name__}")
         return None

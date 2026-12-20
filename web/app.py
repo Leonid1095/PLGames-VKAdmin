@@ -6,6 +6,18 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from database.engine import init_db
+from database.service import create_group, seed_default_settings
+from tasks.scheduler import start_scheduler
+from web.vk_callback import router as callback_router
+from web.oauth import router as oauth_router
+from web.dashboard.routes import router as dashboard_router
+from web.api_public import router as api_router
+from web.miniapp.routes import router as miniapp_router
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request as StarletteRequest
+from core.config import settings as app_settings
+
 # Configure logging at import time. Production runs `uvicorn web.app:app`
 # directly (see vkadmin.service), which never executes main.py — so without
 # this, app-level logs (incl. the LLM health-check failure) never reach the
@@ -18,14 +30,6 @@ logging.basicConfig(
 # access_token в query string, то есть секреты утекали в journald.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-from database.engine import init_db
-from database.service import create_group, seed_default_settings
-from tasks.scheduler import start_scheduler
-from web.vk_callback import router as callback_router
-from web.oauth import router as oauth_router
-from web.dashboard.routes import router as dashboard_router
-from web.api_public import router as api_router
-from web.miniapp.routes import router as miniapp_router
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +43,19 @@ async def _migrate_legacy_group():
     if not settings.VK_TOKEN:
         return
 
-    from database.service import get_group
+    from database.engine import async_session
+    from database.models import Group
+    from sqlalchemy import select
+
     group_id = int(settings.VK_GROUP_ID)
-    existing = await get_group(group_id)
+    async with async_session() as s:
+        existing = await s.scalar(select(Group).where(Group.group_id == group_id))
     if existing:
         return
 
+    if not settings.LEGACY_CALLBACK_SECRET or int(settings.OWNER_VK_ID) <= 0 or group_id <= 0:
+        logger.warning("Legacy group skipped. Configure callback secret and IDs.")
+        return
     logger.info(f"Migrating legacy group {group_id} from .env...")
     from core.crypto import encrypt_token
     encrypted = encrypt_token(settings.VK_TOKEN)
@@ -54,6 +65,7 @@ async def _migrate_legacy_group():
         group_name=f"Legacy Group {group_id}",
         access_token=encrypted,
         admin_vk_id=int(settings.OWNER_VK_ID),
+        secret_key=settings.LEGACY_CALLBACK_SECRET,
     )
     await seed_default_settings(group_id)
 
@@ -90,9 +102,25 @@ async def lifespan(app: FastAPI):
     logger.info("Starting VKAdmin...")
     from core.config import validate_critical_settings
     validate_critical_settings()
+    import fcntl
+    from database.engine import engine
+
+    # In-memory dialog locks and sessions require one service instance per SQLite file.
+    from pathlib import Path
+
+    lock_path = Path(engine.url.database).resolve().with_suffix(".vkadmin.lock")
+    guard = lock_path.open("a")
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        guard.close()
+        raise RuntimeError("VKAdmin is already running on this database")
     await init_db()
     await _migrate_legacy_group()
-    await start_scheduler()
+    from core.config import settings
+
+    if settings.SCHEDULER_ENABLED:
+        await start_scheduler()
 
     # Probe the AI provider so a dead key surfaces in the log instead of
     # masquerading as a generic "Произошла ошибка" in every chat reply.
@@ -103,8 +131,22 @@ async def lifespan(app: FastAPI):
     health_task = asyncio.create_task(_probe_llm_health())
 
     logger.info("VKAdmin is ready!")
-    yield
+    from contextlib import AsyncExitStack
+
+    async with AsyncExitStack() as stack:
+        if connector:
+            await stack.enter_async_context(connector.session_manager.run())
+        yield
+    from web.vk_callback import _background_tasks
+
+    if _background_tasks:
+        await asyncio.wait(list(_background_tasks), timeout=10)
     health_task.cancel()
+    if settings.SCHEDULER_ENABLED:
+        from tasks.scheduler import scheduler
+
+        scheduler.shutdown(wait=False)
+    guard.close()
     logger.info("Shutting down VKAdmin...")
 
 
@@ -114,8 +156,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request as StarletteRequest
 
 
 class VKFrameMiddleware(BaseHTTPMiddleware):
@@ -129,7 +169,8 @@ class VKFrameMiddleware(BaseHTTPMiddleware):
 
         # Baseline hardening applied to every response.
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
 
         is_vk_frame = (
             path.startswith("/miniapp")
@@ -144,6 +185,7 @@ class VKFrameMiddleware(BaseHTTPMiddleware):
             )
         else:
             response.headers["X-Frame-Options"] = "DENY"
+            form_target = "https://chatgpt.com" if path.startswith("/oauth/approve/") else "https://oauth.vk.com"
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; "
                 "script-src 'self' 'unsafe-inline'; "
@@ -155,7 +197,7 @@ class VKFrameMiddleware(BaseHTTPMiddleware):
                 # включая внутренние прыжки VK (id.vk.com, login.vk.com…),
                 # поэтому форма «Подключить группу» уходит JS-навигацией, а не
                 # сабмитом. oauth.vk.com оставлен как fallback без JS.
-                "form-action 'self' https://oauth.vk.com; "
+                f"form-action 'self' {form_target}; "
                 "frame-ancestors 'none'"
             )
         return response
@@ -193,6 +235,17 @@ async def favicon():
 
 @app.get("/api/health")
 async def health():
+    from database.engine import async_session
+    from tasks.scheduler import scheduler
+    from sqlalchemy import text
+
+    try:
+        async with async_session() as s:
+            await s.execute(text("SELECT group_id FROM groups LIMIT 1"))
+        if app_settings.SCHEDULER_ENABLED and not scheduler.running:
+            raise RuntimeError
+    except Exception:
+        return JSONResponse({"status": "unavailable"}, 503)
     return {"status": "ok"}
 
 
@@ -210,3 +263,12 @@ async def health_llm(request: Request):
     from core.agent import check_llm_health
     ok, detail = await check_llm_health()
     return {"status": "ok" if ok else "error", "detail": detail}
+
+
+# Mount last so existing routes remain available. No connector without grants.
+
+connector = None
+if app_settings.MCP_CLIENTS:
+    from web.connector import mount_connector
+
+    connector = mount_connector(app)

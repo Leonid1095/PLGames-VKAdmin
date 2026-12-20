@@ -17,38 +17,31 @@ logger = logging.getLogger(__name__)
 _GITHUB_API = "https://api.github.com"
 
 
-def is_safe_public_url(url: str) -> bool:
-    """SSRF guard: allow only http(s) URLs that resolve to public IPs.
-
-    Blocks loopback/private/link-local/reserved ranges so an admin-supplied
-    (or forged-token-supplied) URL can't reach 127.0.0.1, 169.254.169.254
-    (cloud metadata), or internal services. Checks ONE url — to fetch
-    user-supplied URLs use safe_get(), which re-checks every redirect hop.
-    """
-    try:
-        p = urlparse(url)
-    except Exception:
-        return False
-    if p.scheme not in ("http", "https") or not p.hostname:
-        return False
-    # Свой сайт на этом сервере резолвится в LAN — это не внутренний сервис.
-    # Только точное имя: редирект с него проверяется заново (safe_get).
+def _resolve(url, public_only=False):
+    target = httpx.URL(url)
+    if (
+        target.scheme not in ("https", "http")
+        or not target.host
+        or target.userinfo
+        or target.port is not None
+        or (public_only and target.scheme != "https")
+    ):
+        raise UnsafeURLError()
     own = {h.strip().lower() for h in settings.OWN_HOSTS.split(",") if h.strip()}
-    if p.hostname.lower() in own:
-        return True
+    if not public_only and target.scheme == "https" and target.host in own:
+        return target.host
+    addresses = [ipaddress.ip_address(i[4][0]) for i in socket.getaddrinfo(target.host, None)]
+    if not addresses or any(not a.is_global or a.is_multicast or a.is_reserved for a in addresses):
+        raise UnsafeURLError()
+    return str(addresses[0])
+
+
+def is_safe_public_url(url):
     try:
-        infos = socket.getaddrinfo(p.hostname, None)
+        _resolve(url)
+        return True
     except Exception:
         return False
-    for info in infos:
-        try:
-            addr = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-            return False
-    return True
 
 
 class UnsafeURLError(Exception):
@@ -57,37 +50,63 @@ class UnsafeURLError(Exception):
 
 def _http_client(timeout: float) -> httpx.AsyncClient:
     # Редиректы — только вручную в safe_get, с проверкой каждого шага.
-    return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False)
 
 
 async def safe_get(
-    url: str, *, headers: dict | None = None, timeout: float = 15, max_redirects: int = 5,
+    url: str,
+    *,
+    headers: dict | None = None,
+    timeout: float = 15,
+    max_redirects: int = 5,
+    max_bytes=4 * 1024 * 1024,
+    public_only=False,
 ) -> httpx.Response:
-    """GET пользовательского URL с SSRF-защитой на каждом шаге редиректа.
-
-    httpx с follow_redirects=True проверку обходил: внешний адрес отвечал
-    302 → http://127.0.0.1:<порт>/ и бот читал внутренний сервис.
-    Бросает UnsafeURLError; остаточный риск — DNS rebinding между проверкой
-    и соединением.
-    """
-    async with _http_client(timeout) as client:
+    """Resolve each hop once. Connect to the checked IP with the original Host and TLS name."""
+    async with asyncio.timeout(timeout):
         for _ in range(max_redirects + 1):
-            if not await asyncio.to_thread(is_safe_public_url, url):
-                raise UnsafeURLError(url)
-            resp = await client.get(url, headers=headers)
-            if not resp.is_redirect:
-                return resp
-            url = urljoin(str(resp.url), resp.headers.get("location", ""))
-    raise UnsafeURLError(f"too many redirects: {url}")
+            try:
+                ip = await asyncio.to_thread(_resolve, url, public_only)
+            except Exception:
+                raise UnsafeURLError() from None
+            target = httpx.URL(url)
+            h = {**(headers or {}), "Host": target.netloc.decode(), "Accept-Encoding": "identity"}
+            async with _http_client(timeout) as client:
+                async with client.stream(
+                    "GET",
+                    target.copy_with(host=ip),
+                    headers=h,
+                    extensions={"sni_hostname": target.raw_host.decode()},
+                ) as r:
+                    if r.is_redirect:
+                        url = urljoin(url, r.headers["location"])
+                        headers = None
+                        continue
+                    if r.headers.get("content-encoding", "identity") != "identity":
+                        raise UnsafeURLError()
+                    data = bytearray()
+                    async for chunk in r.aiter_bytes():
+                        if len(data) + len(chunk) > max_bytes:
+                            raise UnsafeURLError()
+                        data.extend(chunk)
+                    return httpx.Response(
+                        r.status_code,
+                        headers=r.headers,
+                        content=bytes(data),
+                        request=httpx.Request("GET", target),
+                    )
+    raise UnsafeURLError()
 
 
-def _github_headers() -> dict:
+def _github_headers(repository="") -> dict:
     """Build GitHub API headers, with auth token if available."""
     headers = {
         "Accept": "application/vnd.github.v3+json",
         "User-Agent": "VKAdminBot/1.0",
     }
-    if settings.GITHUB_TOKEN:
+    if settings.GITHUB_TOKEN and repository in {
+        r.strip() for r in settings.GITHUB_REPOS.split(",") if r.strip()
+    }:
         headers["Authorization"] = f"token {settings.GITHUB_TOKEN}"
     return headers
 
@@ -108,9 +127,6 @@ async def read_url(url: str) -> str:
 
 async def _read_webpage(url: str) -> str:
     """Fetch a web page and extract readable text."""
-    if not is_safe_public_url(url):
-        logger.warning(f"Blocked non-public/unsafe URL fetch: {url}")
-        return "Ошибка: ссылка недоступна (недопустимый или внутренний адрес)."
     try:
         resp = await safe_get(url, timeout=20, headers={
             "User-Agent": "Mozilla/5.0 (compatible; VKAdminBot/1.0)"
@@ -130,8 +146,8 @@ async def _read_webpage(url: str) -> str:
 
         return text[:5000]
     except Exception as e:
-        logger.error(f"Failed to read webpage {url}: {e}")
-        return f"Ошибка загрузки страницы: {e}"
+        logger.error("Page fetch failed (%s)", type(e).__name__)
+        return "Ошибка загрузки страницы"
 
 
 async def _read_github(repo_path: str) -> str:
@@ -151,62 +167,57 @@ async def _read_github(repo_path: str) -> str:
     repo = repo.removesuffix(".git")
     sub = parts[2] if len(parts) > 2 else ""
 
-    headers = _github_headers()
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", f"{owner}/{repo}") or repo in {".", ".."}:
+        return "Ошибка: адрес репозитория"
+    headers = _github_headers(f"{owner}/{repo}")
 
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
-            # Always get repo info
-            repo_resp = await client.get(f"{_GITHUB_API}/repos/{owner}/{repo}", headers=headers)
-            repo_data = repo_resp.json() if repo_resp.status_code == 200 else {}
-
-            result_parts = []
-
-            if repo_data:
-                result_parts.append(
-                    f"Репозиторий: {repo_data.get('full_name', repo_path)}\n"
-                    f"Описание: {repo_data.get('description', 'нет')}\n"
-                    f"Звёзды: {repo_data.get('stargazers_count', 0)}, "
-                    f"Форки: {repo_data.get('forks_count', 0)}\n"
-                    f"Язык: {repo_data.get('language', '?')}"
-                )
-
-            if sub == "releases" or not sub:
-                # Fetch releases
-                rel_resp = await client.get(
-                    f"{_GITHUB_API}/repos/{owner}/{repo}/releases",
-                    headers=headers, params={"per_page": 5},
-                )
-                if rel_resp.status_code == 200:
-                    releases = rel_resp.json()
-                    if releases:
-                        result_parts.append("\n--- Последние релизы ---")
-                        for rel in releases[:5]:
-                            tag = rel.get("tag_name", "?")
-                            name = rel.get("name", tag)
-                            body = rel.get("body", "")[:500]
-                            date = rel.get("published_at", "")[:10]
-                            result_parts.append(f"\n[{tag}] {name} ({date})\n{body}")
-
-            # Always fetch recent commits
-            commits_resp = await client.get(
-                f"{_GITHUB_API}/repos/{owner}/{repo}/commits",
-                headers=headers, params={"per_page": 20},
+        # Always get repo info
+        repo_resp = await safe_get(f"{_GITHUB_API}/repos/{owner}/{repo}", headers=headers)
+        repo_data = repo_resp.json() if repo_resp.status_code == 200 else {}
+        result_parts = []
+        if repo_data:
+            result_parts.append(
+                f"Репозиторий: {repo_data.get('full_name', repo_path)}\n"
+                f"Описание: {repo_data.get('description', 'нет')}\n"
+                f"Звёзды: {repo_data.get('stargazers_count', 0)}, "
+                f"Форки: {repo_data.get('forks_count', 0)}\n"
+                f"Язык: {repo_data.get('language', '?')}"
             )
-            if commits_resp.status_code == 200:
-                commits = commits_resp.json()
-                if commits:
-                    result_parts.append("\n--- Последние коммиты ---")
-                    for c in commits[:20]:
-                        sha = c.get("sha", "")[:7]
-                        msg = c.get("commit", {}).get("message", "").split("\n")[0]
-                        date = c.get("commit", {}).get("author", {}).get("date", "")[:10]
-                        author = c.get("commit", {}).get("author", {}).get("name", "?")
-                        result_parts.append(f"[{sha}] {date} {author}: {msg}")
-
-            return "\n".join(result_parts)[:5000]
-
+        if sub == "releases" or not sub:
+            # Fetch releases
+            rel_resp = await safe_get(
+                f"{_GITHUB_API}/repos/{owner}/{repo}/releases?per_page=5",
+                headers=headers,
+            )
+            if rel_resp.status_code == 200:
+                releases = rel_resp.json()
+                if releases:
+                    result_parts.append("\n--- Последние релизы ---")
+                    for rel in releases[:5]:
+                        tag = rel.get("tag_name", "?")
+                        name = rel.get("name", tag)
+                        body = rel.get("body", "")[:500]
+                        date = rel.get("published_at", "")[:10]
+                        result_parts.append(f"\n[{tag}] {name} ({date})\n{body}")
+        # Always fetch recent commits
+        commits_resp = await safe_get(
+            f"{_GITHUB_API}/repos/{owner}/{repo}/commits?per_page=20",
+            headers=headers,
+        )
+        if commits_resp.status_code == 200:
+            commits = commits_resp.json()
+            if commits:
+                result_parts.append("\n--- Последние коммиты ---")
+                for c in commits[:20]:
+                    sha = c.get("sha", "")[:7]
+                    msg = c.get("commit", {}).get("message", "").split("\n")[0]
+                    date = c.get("commit", {}).get("author", {}).get("date", "")[:10]
+                    author = c.get("commit", {}).get("author", {}).get("name", "?")
+                    result_parts.append(f"[{sha}] {date} {author}: {msg}")
+        return "\n".join(result_parts)[:5000]
     except Exception as e:
-        logger.error(f"GitHub API error for {repo_path}: {e}")
+        logger.error("GitHub API error (%s)", type(e).__name__)
         return await _read_webpage(f"https://github.com/{repo_path}")
 
 

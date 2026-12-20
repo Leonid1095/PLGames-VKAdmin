@@ -1,37 +1,13 @@
-version: "3.8"
-
 services:
   bot:
     build: .
-    container_name: vk_ai_admin_bot
     restart: unless-stopped
-    env_file:
-      - .env
-    ports:
-      - "8000:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-    volumes:
-      - .:/app
-
-  db:
-    image: postgres:15-alpine
-    container_name: vk_ai_admin_db
-    restart: unless-stopped
+    env_file: .env
     environment:
-      POSTGRES_USER: vkbot
-      POSTGRES_PASSWORD: vkbot_password
-      POSTGRES_DB: vkbotdb
+      DATABASE_URL: sqlite+aiosqlite:////data/vkbot.db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:8000:8000"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vkbot -d vkbotdb"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
+      - data:/data
 volumes:
-  pgdata:
+  data:

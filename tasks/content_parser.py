@@ -3,7 +3,7 @@
 import hashlib
 import re
 import logging
-import random
+import asyncio
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin
 
@@ -11,12 +11,14 @@ import feedparser
 import httpx
 
 from core.config import settings
-from core.content_writer import write_from_source, write_from_multiple_sources
+from core.content_writer import write_from_source
 from core.text_guard import is_publishable
-from core.web_reader import read_url, is_safe_public_url, safe_get
+from core.web_reader import read_url, safe_get
 from database.service import (
-    get_content_sources, update_source_fetched,
-    create_scheduled_post, get_setting, set_setting,
+    get_content_sources,
+    update_source_fetched,
+    create_scheduled_post,
+    get_setting,
 )
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,11 @@ def _parse_date(raw) -> datetime | None:
     Used to post the FRESHEST news first and skip stale items — a news admin
     shouldn't resurrect a 3-week-old hotfix after the latest update.
     """
+    if isinstance(raw, (int, float)):
+        try:
+            return datetime.fromtimestamp(raw, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if not raw or not isinstance(raw, str):
         return None
     s = raw.strip().replace("Z", "+00:00")
@@ -52,34 +59,18 @@ async def _get_used_hashes(group_id: int) -> set[str]:
     return set(raw.split(","))
 
 
-async def _save_used_hash(group_id: int, h: str) -> None:
-    """Append a hash to the used list, preserving insertion order (keep last 200).
-
-    Must stay ordered: a set loses order, so trimming could evict the hash we
-    just added and let the same item be re-posted. We read the raw ordered CSV,
-    move/append the new hash to the end, then drop the oldest beyond 200.
-    """
-    raw = await get_setting(group_id, "_used_content_hashes", "")
-    hashes = [x for x in raw.split(",") if x] if raw else []
-    if h in hashes:
-        hashes.remove(h)  # re-add at the end so the freshest stays newest
-    hashes.append(h)
-    trimmed = hashes[-200:]
-    await set_setting(group_id, "_used_content_hashes", ",".join(trimmed))
-
-
 async def parse_rss(url: str) -> list[dict]:
     """Fetch and parse an RSS feed. Returns list of {title, text, link, image_url}."""
-    if not is_safe_public_url(url):
-        logger.warning(f"Blocked non-public RSS URL: {url}")
-        return []
     try:
         resp = await safe_get(url, headers={
             "User-Agent": "Mozilla/5.0 (compatible; VKAdminBot/1.0)",
         })
-        feed = feedparser.parse(resp.text)
+        resp.raise_for_status()
+        feed = await asyncio.to_thread(feedparser.parse, resp.content)
+        if feed.bozo and not feed.entries:
+            raise ValueError("Invalid RSS")
         items = []
-        for entry in feed.entries[:10]:
+        for entry in feed.entries[:1000]:
             title = entry.get("title", "")
             summary = entry.get("summary", entry.get("description", ""))
             # Extract first image from HTML summary before stripping tags
@@ -120,27 +111,34 @@ async def parse_rss(url: str) -> list[dict]:
                 })
         return items
     except Exception as e:
-        logger.error(f"RSS parse error for {url}: {e}")
-        return []
+        raise ValueError("RSS") from e
 
 
 async def parse_vk_group(source_url: str) -> list[dict]:
     """Fetch recent posts from a VK group wall."""
     try:
-        group_id = source_url.strip().lstrip("-")
+        group_id = (
+            re.sub(r"^(?:https?://)?(?:www\.)?vk\.(?:com|ru)/", "", source_url.strip())
+            .split("/")[0]
+            .lstrip("-")
+        )
+        if not re.fullmatch(r"[a-zA-Z0-9._]+", group_id):
+            raise ValueError
+
         async with httpx.AsyncClient(timeout=15) as client:
             resp = await client.get(
                 "https://api.vk.com/method/wall.get",
                 params={
-                    "domain": group_id,
+                    **({"owner_id": -int(group_id)} if group_id.isdigit() else {"domain": group_id}),
                     "count": 10,
                     "access_token": settings.VK_APP_SERVICE_KEY,
                     "v": "5.199",
                 },
             )
+        resp.raise_for_status()
         data = resp.json()
         items = []
-        for post in data.get("response", {}).get("items", []):
+        for post in data["response"]["items"]:
             text = post.get("text", "").strip()
             if text and len(text) > 30:
                 # Extract first photo attachment
@@ -154,30 +152,32 @@ async def parse_vk_group(source_url: str) -> list[dict]:
                             image_url = best.get("url", "")
                         break
 
-                items.append({
-                    "title": "", "text": text[:1000],
-                    "link": "", "image_url": image_url,
-                })
+                items.append(
+                    {
+                        "title": "",
+                        "text": text[:1000],
+                        "date": datetime.fromtimestamp(post["date"], timezone.utc),
+                        "link": f"https://vk.com/wall{post['owner_id']}_{post['id']}",
+                        "image_url": image_url,
+                    }
+                )
         return items
     except Exception as e:
-        logger.error(f"VK group parse error for {source_url}: {e}")
-        return []
+        raise ValueError("VK") from e
 
 
 async def parse_api(url: str) -> list[dict]:
     """Fetch news from a JSON API."""
-    if not is_safe_public_url(url):
-        logger.warning(f"Blocked non-public API URL: {url}")
-        return []
     try:
         resp = await safe_get(url)
+        resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict):
-            data = data.get("items", data.get("news", data.get("data", [])))
+            data = data.get("items", data.get("news", data.get("data")))
         if not isinstance(data, list):
-            return []
+            raise ValueError("API format")
         items = []
-        for entry in data[:10]:
+        for entry in data[:1000]:
             title = entry.get("title") or entry.get("title_ru") or ""
             text = entry.get("text") or entry.get("text_ru") or entry.get("description") or ""
             text = re.sub(r"<[^>]+>", "", text).strip()
@@ -204,15 +204,15 @@ async def parse_api(url: str) -> list[dict]:
                 })
         return items
     except Exception as e:
-        # repr: у таймаутов httpx str() пустой — в журнале было «error for …:» без причины.
-        logger.error(f"API parse error for {url}: {e!r}")
-        return []
+        raise ValueError("API") from e
 
 
 async def parse_web(url: str) -> list[dict]:
     """Fetch a web page and return as single source item."""
     content = await read_url(url)
-    if content.startswith("Ошибка") or len(content.strip()) < 50:
+    if content.startswith("Ошибка"):
+        raise ValueError("Web")
+    if len(content.strip()) < 50:
         return []
     return [{"title": "", "text": content[:3000], "link": url, "image_url": ""}]
 
@@ -227,7 +227,11 @@ async def fetch_and_schedule(group_id: int) -> int:
         return 0
 
     used_hashes = await _get_used_hashes(group_id)
+    from database.service import used_materials
+
+    used_hashes.update(await used_materials(group_id))
     scheduled = 0
+    pool = []
 
     for source in sources:
         try:
@@ -242,10 +246,11 @@ async def fetch_and_schedule(group_id: int) -> int:
             else:
                 continue
         except Exception as e:
-            logger.error(f"Parse error for source #{source.id}: {e}")
+            logger.error("Source %s failed (%s)", source.id, type(e).__name__)
+            await update_source_fetched(source.id, "error")
             continue
 
-        await update_source_fetched(source.id)
+        await update_source_fetched(source.id, "ok" if items else "empty")
 
         if not items:
             continue
@@ -284,11 +289,15 @@ async def fetch_and_schedule(group_id: int) -> int:
             if not fresh_items:
                 continue
 
-        # Post the NEWEST item first (dated desc, undated last). News must be
-        # current — never pick by text length as before.
-        _epoch = datetime.min.replace(tzinfo=timezone.utc)
-        fresh_items.sort(key=lambda it: (it.get("date") is not None, it.get("date") or _epoch), reverse=True)
-        chosen = fresh_items[0]
+        pool.extend(
+            (item, source)
+            for item in fresh_items
+            if not item.get("date") or item["date"] <= datetime.now(timezone.utc)
+        )
+
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    pool.sort(key=lambda pair: pair[0].get("date") or epoch, reverse=True)
+    for chosen, source in pool[:25]:
         chosen_hash = _item_hash(chosen)
 
         # If item has a link and text is short — fetch full content from link
@@ -334,7 +343,7 @@ async def fetch_and_schedule(group_id: int) -> int:
                 ),
             )
 
-        if not is_publishable(post_text):
+        if not is_publishable(post_text) or len(post_text) > 4000:
             continue
 
         # Upload image: source image > Pexels search > no image
@@ -362,22 +371,18 @@ async def fetch_and_schedule(group_id: int) -> int:
         except Exception as img_err:
             logger.warning(f"Image handling failed for source #{source.id}: {img_err}")
 
-        # Schedule 1-4 hours from now
-        delay_hours = random.randint(1, 4)
-        scheduled_at = datetime.now(timezone.utc) + timedelta(hours=delay_hours)
-
         await create_scheduled_post(
-            group_id=group_id, text=post_text,
-            scheduled_at=scheduled_at, source="parsed",
+            group_id=group_id,
+            text=post_text,
+            scheduled_at=datetime.now(timezone.utc),
+            source="parsed",
             attachments=attachment,
+            content_hash=chosen_hash,
         )
-        # Mark used only AFTER the post is actually scheduled, so a failed
-        # fetch/generation doesn't permanently burn the item (B1).
-        await _save_used_hash(group_id, chosen_hash)
         scheduled += 1
         logger.info(f"Scheduled post from source #{source.id} for group {group_id} (image: {'yes' if attachment else 'no'})")
 
-        # Max 1 post per source per cycle to avoid spam
+        # Max 1 post per group per cycle to avoid spam
         break
 
     return scheduled

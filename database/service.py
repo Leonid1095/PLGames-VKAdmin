@@ -1,4 +1,7 @@
 import json
+from core.config import settings
+from core.crypto import encrypt_token, decrypt_token
+from sqlalchemy import Integer, cast, func
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,13 +39,12 @@ DEFAULT_SETTINGS = {
     "group_description": ("", "О чём эта группа (заполняется при онбординге)"),
     "moderation_level": ("3", "Уровень модерации от 1 (мягкий) до 5 (строгий)"),
     "autopost_enabled": ("false", "Автопостинг: true / false"),
-
     # === Internal (managed by AI agent) ===
-    "active_model": ("plgames-ai", "internal"),
+    "active_model": (settings.DEFAULT_MODEL, "internal"),
     "system_prompt": (
         "Ты вежливый и отзывчивый помощник-администратор группы ВКонтакте. "
         "Отвечай по делу и дружелюбно. Помни контекст диалога.",
-        "internal"
+        "internal",
     ),
     "autopost_interval_hours": ("6", "internal"),
     "reply_to_comments": ("true", "internal"),
@@ -99,21 +101,21 @@ async def create_group(
 async def get_group(group_id: int) -> Group | None:
     async with async_session() as session:
         result = await session.execute(
-            select(Group).where(Group.group_id == group_id, Group.is_active == True)
+            select(Group).where(Group.group_id == group_id, Group.is_active.is_(True))
         )
         return result.scalar_one_or_none()
 
 
 async def get_all_active_groups() -> list[Group]:
     async with async_session() as session:
-        result = await session.execute(select(Group).where(Group.is_active == True))
+        result = await session.execute(select(Group).where(Group.is_active.is_(True)))
         return list(result.scalars().all())
 
 
 async def get_groups_by_admin(admin_vk_id: int) -> list[Group]:
     async with async_session() as session:
         result = await session.execute(
-            select(Group).where(Group.admin_vk_id == admin_vk_id, Group.is_active == True)
+            select(Group).where(Group.admin_vk_id == admin_vk_id, Group.is_active.is_(True))
         )
         return list(result.scalars().all())
 
@@ -137,21 +139,32 @@ async def get_setting(group_id: int, key: str, default: str = "") -> str:
             )
         )
         row = result.scalar_one_or_none()
+        if row and key in PRIVATE and row.value.startswith("enc:"):
+            return decrypt_token(row.value[4:])
         return row.value if row else default
 
 
-async def set_setting(group_id: int, key: str, value: str) -> None:
-    async with async_session() as session:
-        stmt = (
-            _upsert(GroupSettings)
-            .values(group_id=group_id, key=key, value=value)
-            .on_conflict_do_update(
-                index_elements=["group_id", "key"],
-                set_={"value": value},
+PRIVATE = {"widget_token", "telegram_bot_token"}
+
+
+async def set_many_settings(changes: dict[int, dict[str, str]]):
+    rows = [
+        dict(group_id=gid, key=key, value="enc:" + encrypt_token(value) if key in PRIVATE and value else value)
+        for gid, values in changes.items()
+        for key, value in values.items()
+    ]
+    if rows:
+        async with async_session.begin() as s:
+            stmt = _upsert(GroupSettings).values(rows)
+            await s.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=["group_id", "key"], set_={"value": stmt.excluded.value}
+                )
             )
-        )
-        await session.execute(stmt)
-        await session.commit()
+
+
+async def set_setting(group_id: int, key: str, value: str) -> None:
+    await set_many_settings({group_id: {key: value}})
 
 
 async def seed_default_settings(group_id: int) -> None:
@@ -191,59 +204,30 @@ async def get_user_history(group_id: int, vk_id: int) -> list[dict]:
 
 
 async def save_user_history(group_id: int, vk_id: int, history: list[dict]) -> None:
-    history = history[-(MAX_MEMORY_MESSAGES * 2):]
-    async with async_session() as session:
-        result = await session.execute(
-            select(UserContext).where(
-                UserContext.group_id == group_id, UserContext.vk_id == vk_id,
+    values = dict(
+        context_data=json.dumps(history[-MAX_MEMORY_MESSAGES * 2 :], ensure_ascii=False),
+        last_interaction=datetime.now(timezone.utc),
+    )
+    async with async_session.begin() as s:
+        await s.execute(
+            _upsert(UserContext)
+            .values(group_id=group_id, vk_id=vk_id, **values)
+            .on_conflict_do_update(index_elements=["group_id", "vk_id"], set_=values)
+        )
+
+
+async def set_human_mode(group_id: int, vk_id: int, until: datetime | None, extend_only: bool = False):
+    condition = None
+    if extend_only and until:
+        condition = UserContext.human_mode_until.is_(None) | (UserContext.human_mode_until < until)
+    async with async_session.begin() as s:
+        await s.execute(
+            _upsert(UserContext)
+            .values(group_id=group_id, vk_id=vk_id, context_data="", human_mode_until=until)
+            .on_conflict_do_update(
+                index_elements=["group_id", "vk_id"], set_={"human_mode_until": until}, where=condition
             )
         )
-        row = result.scalar_one_or_none()
-        if row:
-            row.context_data = json.dumps(history, ensure_ascii=False)
-            row.last_interaction = datetime.now(timezone.utc)
-        else:
-            session.add(UserContext(
-                group_id=group_id, vk_id=vk_id,
-                context_data=json.dumps(history, ensure_ascii=False),
-                last_interaction=datetime.now(timezone.utc),
-            ))
-        await session.commit()
-
-
-# ─── Human handoff («живой админ в диалоге») ─────────────────────────────────
-
-async def set_human_mode(
-    group_id: int, vk_id: int, until: datetime | None, extend_only: bool = False,
-) -> None:
-    """Пока until в будущем — бот молчит в этом диалоге. None = вернуть бота.
-
-    extend_only: только продлить — ручной ответ админа (2 ч) не должен
-    сокращать уже идущую 24-часовую паузу после эскалации.
-    """
-    async with async_session() as session:
-        result = await session.execute(
-            select(UserContext).where(
-                UserContext.group_id == group_id, UserContext.vk_id == vk_id,
-            )
-        )
-        row = result.scalar_one_or_none()
-        if row:
-            current = row.human_mode_until
-            if extend_only and current is not None and until is not None:
-                # SQLite отдаёт naive UTC — сравниваем в naive UTC.
-                cur = current.replace(tzinfo=None) if current.tzinfo is None else \
-                    current.astimezone(timezone.utc).replace(tzinfo=None)
-                new = until.astimezone(timezone.utc).replace(tzinfo=None) if until.tzinfo else until
-                if cur >= new:
-                    return
-            row.human_mode_until = until
-        else:
-            session.add(UserContext(
-                group_id=group_id, vk_id=vk_id, context_data="",
-                human_mode_until=until,
-            ))
-        await session.commit()
 
 
 async def is_human_mode_active(group_id: int, vk_id: int) -> bool:
@@ -264,14 +248,25 @@ async def is_human_mode_active(group_id: int, vk_id: int) -> bool:
 
 
 async def create_escalation(
-    group_id: int, vk_id: int, user_name: str, reason: str, urgency: str = "normal",
-) -> None:
+    group_id: int,
+    vk_id: int,
+    user_name: str,
+    reason: str,
+    urgency: str = "normal",
+    peer_id=None,
+) -> int:
     async with async_session() as session:
-        session.add(Escalation(
-            group_id=group_id, vk_id=vk_id, user_name=user_name[:100],
-            reason=reason[:300], urgency=urgency,
-        ))
+        row = Escalation(
+            peer_id=peer_id,
+            group_id=group_id,
+            vk_id=vk_id,
+            user_name=user_name[:100],
+            reason=reason[:300],
+            urgency=urgency,
+        )
+        session.add(row)
         await session.commit()
+        return row.id
 
 
 async def resolve_escalations(group_id: int, vk_id: int) -> None:
@@ -339,12 +334,26 @@ class UserStatsDTO:
 
 def _stats_to_dto(stats: UserStats) -> UserStatsDTO:
     return UserStatsDTO(
-        group_id=stats.group_id, vk_id=stats.vk_id,
-        xp=stats.xp, level=stats.level,
-        messages_count=stats.messages_count, reputation=stats.reputation,
-        warnings=stats.warnings, is_vip=stats.is_vip,
-        vip_expires=stats.vip_expires, balance=stats.balance,
-        daily_requests=stats.daily_requests, last_request_date=stats.last_request_date,
+        group_id=stats.group_id,
+        vk_id=stats.vk_id,
+        xp=stats.xp,
+        level=stats.level,
+        messages_count=stats.messages_count,
+        reputation=stats.reputation,
+        warnings=stats.warnings,
+        is_vip=bool(
+            stats.is_vip
+            and (
+                not stats.vip_expires
+                or stats.vip_expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc)
+            )
+        ),
+        vip_expires=stats.vip_expires,
+        balance=stats.balance,
+        daily_requests=stats.daily_requests
+        if stats.last_request_date and stats.last_request_date.date() == datetime.now(timezone.utc).date()
+        else 0,
+        last_request_date=stats.last_request_date,
     )
 
 
@@ -385,11 +394,11 @@ async def check_and_increment_limit(group_id: int, vk_id: int, max_daily: int = 
 
         now = datetime.now(timezone.utc)
         today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        max_daily = 1000000 if stats.is_vip else max_daily
+        max_daily = 1000000 if _stats_to_dto(stats).is_vip or max_daily == 0 else max_daily
 
         # Effective counter: reset to 0 if last request was before today
         effective_count = case(
-            (UserStats.last_request_date == None, 0),
+            (UserStats.last_request_date.is_(None), 0),
             (UserStats.last_request_date < today_start, 0),
             else_=UserStats.daily_requests,
         )
@@ -413,6 +422,9 @@ async def check_and_increment_limit(group_id: int, vk_id: int, max_daily: int = 
 
 async def grant_vip(group_id: int, vk_id: int, days: int) -> None:
     from datetime import timedelta
+
+    if days <= 0:
+        raise ValueError("VIP duration must be positive")
     async with async_session() as session:
         await _ensure_stats_row(session, group_id, vk_id)
         result = await session.execute(
@@ -424,7 +436,7 @@ async def grant_vip(group_id: int, vk_id: int, days: int) -> None:
 
         stats.is_vip = True
         now = datetime.now(timezone.utc)
-        if stats.vip_expires and stats.vip_expires > now:
+        if stats.vip_expires and stats.vip_expires.replace(tzinfo=timezone.utc) > now:
             stats.vip_expires += timedelta(days=days)
         else:
             stats.vip_expires = now + timedelta(days=days)
@@ -598,7 +610,7 @@ async def claim_suggestion(suggestion_id: int, group_id: int) -> SuggestedPost |
                 SuggestedPost.group_id == group_id,
                 SuggestedPost.status == "pending",
             )
-            .values(status="publishing")
+            .values(status="publishing", claimed_at=datetime.now(timezone.utc))
         )
         await session.commit()
         if result.rowcount != 1:
@@ -621,25 +633,41 @@ async def release_suggestion(suggestion_id: int, group_id: int) -> None:
         await session.commit()
 
 
-async def review_suggestion(suggestion_id: int, group_id: int, status: str, reviewed_by: int, reject_reason: str = "") -> None:
-    async with async_session() as session:
-        result = await session.execute(
-            select(SuggestedPost).where(
+async def review_suggestion(suggestion_id, group_id, status, reviewed_by, reject_reason="", vk_post_id=None):
+    async with async_session.begin() as s:
+        changed = await s.execute(
+            update(SuggestedPost)
+            .where(
                 SuggestedPost.id == suggestion_id,
                 SuggestedPost.group_id == group_id,
+                SuggestedPost.status == ("pending" if status == "rejected" else "publishing"),
+            )
+            .values(
+                status=status,
+                reviewed_by=reviewed_by,
+                reviewed_at=datetime.now(timezone.utc),
+                vk_post_id=vk_post_id,
+                reject_reason=reject_reason,
             )
         )
-        post = result.scalar_one_or_none()
-        if post:
-            post.status = status
-            post.reviewed_by = reviewed_by
-            post.reviewed_at = datetime.now(timezone.utc)
-            if reject_reason:
-                post.reject_reason = reject_reason
-            await session.commit()
+        return changed.rowcount == 1
 
 
-# ─── Content Sources (Парсинг) ───────────────────────────────────────────────
+async def profile_details(stats):
+    try:
+        cap = int(await get_setting(stats.group_id, "daily_msg_limit", "10"))
+    except ValueError:
+        cap = 10
+    async with async_session() as s:
+        higher = await s.scalar(
+            select(func.count())
+            .select_from(UserStats)
+            .where(UserStats.group_id == stats.group_id, UserStats.xp > stats.xp)
+        )
+    group = await get_group(stats.group_id)
+    unlimited = stats.is_vip or cap <= 0 or (group and group.admin_vk_id == stats.vk_id)
+    return higher + 1, "Безлимит" if unlimited else max(0, cap - stats.daily_requests)
+
 
 async def add_content_source(group_id: int, source_type: str, source_url: str, filter_keywords: str = "") -> ContentSource:
     async with async_session() as session:
@@ -657,7 +685,8 @@ async def get_content_sources(group_id: int) -> list[ContentSource]:
     async with async_session() as session:
         result = await session.execute(
             select(ContentSource).where(
-                ContentSource.group_id == group_id, ContentSource.is_active == True,
+                ContentSource.group_id == group_id,
+                ContentSource.is_active.is_(True),
             )
         )
         return list(result.scalars().all())
@@ -679,7 +708,7 @@ async def delete_content_source(source_id: int, group_id: int) -> bool:
         return False
 
 
-async def update_source_fetched(source_id: int) -> None:
+async def update_source_fetched(source_id: int, outcome="ok") -> None:
     async with async_session() as session:
         result = await session.execute(
             select(ContentSource).where(ContentSource.id == source_id)
@@ -687,19 +716,30 @@ async def update_source_fetched(source_id: int) -> None:
         src = result.scalar_one_or_none()
         if src:
             src.last_fetched_at = datetime.now(timezone.utc)
+            src.last_result = outcome
+            if outcome != "error":
+                src.last_success_at = src.last_fetched_at
             await session.commit()
 
 
 # ─── Scheduled Posts (Контент-план) ──────────────────────────────────────────
 
 async def create_scheduled_post(
-    group_id: int, text: str, scheduled_at: datetime,
-    source: str = "manual", attachments: str = "",
+    group_id: int,
+    text: str,
+    scheduled_at: datetime,
+    source: str = "manual",
+    attachments: str = "",
+    content_hash=None,
 ) -> ScheduledPost:
     async with async_session() as session:
         post = ScheduledPost(
-            group_id=group_id, text=text, scheduled_at=scheduled_at,
-            source=source, attachments=attachments,
+            group_id=group_id,
+            text=text,
+            scheduled_at=scheduled_at,
+            source=source,
+            attachments=attachments,
+            content_hash=content_hash,
         )
         session.add(post)
         await session.commit()
@@ -719,89 +759,101 @@ async def get_due_posts() -> list[ScheduledPost]:
 
 
 async def reset_stale_publishing(older_than_minutes: int = 15) -> int:
-    """Recover posts stuck in 'publishing' — claimed but never finished (e.g. a
-    crash between the VK call and mark_post_*). Returns them to 'pending' so a
-    later tick retries them. Returns how many were recovered."""
     from datetime import timedelta
     cutoff = datetime.now(timezone.utc) - timedelta(minutes=older_than_minutes)
-    async with async_session() as session:
-        res = await session.execute(
+    async with async_session.begin() as s:
+        for model in (ScheduledPost, SuggestedPost):
+            res = await s.execute(
+                update(model)
+                .where(model.status == "publishing", model.claimed_at.is_(None) | (model.claimed_at <= cutoff))
+                .values(status="uncertain")
+            )
+            if model is ScheduledPost:
+                count = res.rowcount
+        return count
+
+
+async def claim_due_posts(limit: int = 25):
+    import uuid
+
+    now = datetime.now(timezone.utc)
+    auto = (ScheduledPost.source == "parsed") | ScheduledPost.source.startswith("task:")
+    enabled = select(GroupSettings.group_id).where(
+        GroupSettings.key == "autopost_enabled", GroupSettings.value == "true"
+    )
+    active = select(Group.group_id).where(Group.is_active.is_(True))
+    due = (
+        select(ScheduledPost.id)
+        .where(
+            ScheduledPost.group_id.in_(active),
+            ScheduledPost.scheduled_at <= now,
+            ScheduledPost.status == "pending",
+            (~auto | ScheduledPost.group_id.in_(enabled)),
+        )
+        .order_by(ScheduledPost.scheduled_at)
+        .limit(limit)
+    )
+    async with async_session.begin() as s:
+        return list(
+            await s.scalars(
+                update(ScheduledPost)
+                .where(ScheduledPost.id.in_(due), ScheduledPost.status == "pending")
+                .values(status="publishing", claimed_at=now, claim_id=uuid.uuid4().hex)
+                .returning(ScheduledPost)
+            )
+        )
+
+
+async def finish_claim(post, status, vk_id=None):
+    async with async_session.begin() as s:
+        values = dict(status=status, vk_post_id=vk_id)
+        if status == "published":
+            values["published_at"] = datetime.now(timezone.utc)
+        elif status == "failed":
+            values["content_hash"] = None
+        elif status == "retry":
+            values["attempts"] = post.attempts + 1
+            values["status"] = "pending" if post.attempts < 2 else "failed"
+            if values["status"] == "failed":
+                values["content_hash"] = None
+        await s.execute(
             update(ScheduledPost)
             .where(
+                ScheduledPost.id == post.id,
                 ScheduledPost.status == "publishing",
-                ScheduledPost.scheduled_at <= cutoff,
+                ScheduledPost.claim_id == post.claim_id,
             )
-            .values(status="pending")
+            .values(**values)
         )
-        await session.commit()
-        return res.rowcount or 0
 
 
-async def claim_due_posts(limit: int = 25) -> list[ScheduledPost]:
-    """Atomically claim due posts (pending → publishing) before publishing them.
-    A post is only ever handed to ONE caller, so an overlapping tick or a
-    re-delivery can't publish the same post twice (B6 idempotency)."""
-    now = datetime.now(timezone.utc)
-    async with async_session() as session:
-        result = await session.execute(
-            select(ScheduledPost.id)
-            .where(ScheduledPost.scheduled_at <= now, ScheduledPost.status == "pending")
-            .order_by(ScheduledPost.scheduled_at.asc())
-            .limit(limit)
-        )
-        ids = [r[0] for r in result.all()]
-        claimed: list[int] = []
-        for pid in ids:
-            res = await session.execute(
-                update(ScheduledPost)
-                .where(ScheduledPost.id == pid, ScheduledPost.status == "pending")
-                .values(status="publishing")
+async def has_parsed_pending(group_id):
+    async with async_session() as s:
+        return bool(
+            await s.scalar(
+                select(ScheduledPost.id).where(
+                    ScheduledPost.group_id == group_id,
+                    ScheduledPost.source == "parsed",
+                    ScheduledPost.status.in_(["pending", "publishing", "uncertain"]),
+                )
             )
-            if res.rowcount == 1:
-                claimed.append(pid)
-        await session.commit()
-        if not claimed:
-            return []
-        result = await session.execute(
-            select(ScheduledPost)
-            .where(ScheduledPost.id.in_(claimed))
-            .order_by(ScheduledPost.scheduled_at.asc())
         )
-        return list(result.scalars().all())
 
 
-async def mark_post_published(post_id: int, vk_post_id: int) -> None:
-    async with async_session() as session:
-        result = await session.execute(
-            select(ScheduledPost).where(ScheduledPost.id == post_id)
+async def used_materials(group_id):
+    async with async_session() as s:
+        return set(
+            await s.scalars(
+                select(ScheduledPost.content_hash).where(
+                    ScheduledPost.group_id == group_id, ScheduledPost.content_hash.is_not(None)
+                )
+            )
         )
-        post = result.scalar_one_or_none()
-        if post:
-            post.status = "published"
-            post.published_at = datetime.now(timezone.utc)
-            post.vk_post_id = vk_post_id
-            await session.commit()
-
-
-async def mark_post_failed(post_id: int, max_attempts: int = 3) -> None:
-    """Record a failed publish attempt. Below max_attempts the post returns to
-    'pending' for a later retry; once exhausted it is marked 'failed' for good —
-    so a transient VK error no longer kills a post, and a permanent one no
-    longer leaves it stuck publishing forever."""
-    async with async_session() as session:
-        result = await session.execute(
-            select(ScheduledPost).where(ScheduledPost.id == post_id)
-        )
-        post = result.scalar_one_or_none()
-        if post:
-            post.attempts = (post.attempts or 0) + 1
-            post.status = "failed" if post.attempts >= max_attempts else "pending"
-            await session.commit()
 
 
 async def get_content_plan(group_id: int, date: datetime) -> list[ScheduledPost]:
     start = date.replace(hour=0, minute=0, second=0, microsecond=0)
-    end = start.replace(hour=23, minute=59, second=59)
+    end = start.replace(hour=23, minute=59, second=59, microsecond=999999)
     async with async_session() as session:
         result = await session.execute(
             select(ScheduledPost)
@@ -900,8 +952,9 @@ async def remove_ban_record(group_id: int, vk_id: int) -> None:
     async with async_session() as session:
         result = await session.execute(
             select(BanRecord).where(
-                BanRecord.group_id == group_id, BanRecord.vk_id == vk_id,
-                BanRecord.unbanned_at == None,
+                BanRecord.group_id == group_id,
+                BanRecord.vk_id == vk_id,
+                BanRecord.unbanned_at.is_(None),
             )
         )
         rec = result.scalar_one_or_none()
@@ -943,7 +996,8 @@ async def get_content_tasks(group_id: int) -> list[ContentTask]:
     async with async_session() as session:
         result = await session.execute(
             select(ContentTask).where(
-                ContentTask.group_id == group_id, ContentTask.is_active == True,
+                ContentTask.group_id == group_id,
+                ContentTask.is_active.is_(True),
             )
         )
         return list(result.scalars().all())
@@ -951,9 +1005,7 @@ async def get_content_tasks(group_id: int) -> list[ContentTask]:
 
 async def get_all_active_content_tasks() -> list[ContentTask]:
     async with async_session() as session:
-        result = await session.execute(
-            select(ContentTask).where(ContentTask.is_active == True)
-        )
+        result = await session.execute(select(ContentTask).where(ContentTask.is_active.is_(True)))
         return list(result.scalars().all())
 
 
@@ -979,6 +1031,7 @@ async def delete_content_task(task_id: int, group_id: int) -> bool:
         task = result.scalar_one_or_none()
         if task:
             task.is_active = False
+            task.name = f"deleted-{task.id}-{__import__('uuid').uuid4().hex}"
             await session.commit()
             return True
         return False
@@ -991,36 +1044,62 @@ async def delete_content_task(task_id: int, group_id: int) -> bool:
 #   _joins_since_digest / _leaves_since_digest : counters for the admin digest
 
 
-async def record_member_join(group_id: int) -> None:
-    joins = await get_setting(group_id, "_joins_since_digest", "0")
-    try:
-        joins_n = int(joins) + 1
-    except ValueError:
-        joins_n = 1
-    await set_setting(group_id, "_joins_since_digest", str(joins_n))
+async def _increment(group_id, key):
+    async with async_session.begin() as s:
+        await s.execute(
+            _upsert(GroupSettings)
+            .values(group_id=group_id, key=key, value="1")
+            .on_conflict_do_update(
+                index_elements=["group_id", "key"], set_={"value": cast(GroupSettings.value, Integer) + 1}
+            )
+        )
 
 
-async def record_member_leave(group_id: int) -> None:
-    leaves = await get_setting(group_id, "_leaves_since_digest", "0")
-    try:
-        leaves_n = int(leaves) + 1
-    except ValueError:
-        leaves_n = 1
-    await set_setting(group_id, "_leaves_since_digest", str(leaves_n))
+async def record_member_join(group_id: int):
+    await _increment(group_id, "_joins_since_digest")
 
 
-async def take_daily_membership_state(group_id: int) -> dict:
-    """Read the accumulated join/leave state and reset it. Returns
-    {"joins": int, "leaves": int}."""
-    try:
-        joins = int(await get_setting(group_id, "_joins_since_digest", "0"))
-    except ValueError:
-        joins = 0
-    try:
-        leaves = int(await get_setting(group_id, "_leaves_since_digest", "0"))
-    except ValueError:
-        leaves = 0
+async def record_member_leave(group_id: int):
+    await _increment(group_id, "_leaves_since_digest")
 
-    await set_setting(group_id, "_joins_since_digest", "0")
-    await set_setting(group_id, "_leaves_since_digest", "0")
-    return {"joins": joins, "leaves": leaves}
+
+async def take_daily_membership_state(group_id: int):
+    return {k: int(await get_setting(group_id, f"_{k}_since_digest", "0")) for k in ("joins", "leaves")}
+
+
+async def commit_digest(group_id, counts, timestamp):
+    async with async_session.begin() as s:
+        for k, n in counts.items():
+            await s.execute(
+                update(GroupSettings)
+                .where(GroupSettings.group_id == group_id, GroupSettings.key == f"_{k}_since_digest")
+                .values(value=func.max(0, cast(GroupSettings.value, Integer) - n))
+            )
+        await s.execute(
+            _upsert(GroupSettings)
+            .values(group_id=group_id, key="_last_daily_summary", value=timestamp)
+            .on_conflict_do_update(index_elements=["group_id", "key"], set_={"value": timestamp})
+        )
+
+
+async def unresolved(group_id):
+    async with async_session() as s:
+        return list(
+            await s.scalars(
+                select(Escalation)
+                .where(Escalation.group_id == group_id, Escalation.resolved.is_(False))
+                .order_by(Escalation.created_at)
+            )
+        )
+
+
+async def schedule_once(group_id, text, scheduled_at, key, source="manual", attachments=""):
+    from core.operations import finish
+
+    async with async_session.begin() as s:
+        post = ScheduledPost(
+            group_id=group_id, text=text, scheduled_at=scheduled_at, source=source, attachments=attachments
+        )
+        s.add(post)
+        await s.flush()
+        return await finish(key, {"ok": True, "post_id": post.id, "scheduled_at": scheduled_at.isoformat()}, s)

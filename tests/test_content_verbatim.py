@@ -27,6 +27,10 @@ ITEM = {"title": "Заказ музыки: без плеера заказы жд
 
 
 async def _source(monkeypatch, verbatim):
+    from database.service import create_group
+    from core.crypto import encrypt_token
+
+    await create_group(GID, "Test", encrypt_token("t"), 1)
     await add_content_source(GID, "api", "https://plgamesbot.ru/api/news")
     if verbatim:
         await set_setting(GID, "content_verbatim", "true")

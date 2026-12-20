@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 COOKIE_NAME = "vkadmin_session"
 CSRF_COOKIE_NAME = "vkadmin_csrf"
-_SESSION_TOKEN = None
+_sessions: dict[bytes, float] = {}
 
 # Mark cookies Secure when the public URL is HTTPS, so the session/CSRF cookies
 # are never sent over plaintext. Left off for local http:// dev so login works.
@@ -20,29 +20,27 @@ _COOKIE_SECURE = settings.BASE_URL.lower().startswith("https")
 
 
 def _get_session_token() -> str:
-    """Server-side session cookie value.
-
-    Derived from SESSION_SECRET (falls back to JWT_SECRET) via a domain-separated
-    HMAC, so the cookie value is not equal to the signing secret or the password.
-    """
-    global _SESSION_TOKEN
-    if _SESSION_TOKEN is None:
-        seed = settings.SESSION_SECRET or settings.JWT_SECRET
-        _SESSION_TOKEN = hmac.new(
-            seed.encode(), b"vkadmin-dashboard-session-v1", hashlib.sha256
-        ).hexdigest()[:32]
-    return _SESSION_TOKEN
+    now = time.monotonic()
+    for key, expiry in list(_sessions.items()):
+        if expiry <= now:
+            del _sessions[key]
+    if len(_sessions) >= 512:
+        _sessions.pop(next(iter(_sessions)))
+    token = secrets.token_urlsafe(32)
+    _sessions[hashlib.sha256(token.encode()).digest()] = now + 86400 * 30
+    return token
 
 
 def get_dashboard_password() -> str:
-    """Dashboard login password — DASHBOARD_PASSWORD, or JWT_SECRET if unset."""
-    return settings.DASHBOARD_PASSWORD or settings.JWT_SECRET
+    return settings.DASHBOARD_PASSWORD
+
+
+def _session_key(request):
+    return hashlib.sha256(request.cookies.get(COOKIE_NAME, "").encode()).digest()
 
 
 def is_authenticated(request: Request) -> bool:
-    """Check if the request has a valid session cookie."""
-    cookie = request.cookies.get(COOKIE_NAME, "")
-    return hmac.compare_digest(cookie, _get_session_token())
+    return _sessions.get(_session_key(request), 0) > time.monotonic()
 
 
 def set_auth_cookie(response: Response) -> Response:
@@ -58,8 +56,9 @@ def set_auth_cookie(response: Response) -> Response:
     return response
 
 
-def clear_auth_cookie(response: Response) -> Response:
+def clear_auth_cookie(response: Response, request: Request) -> Response:
     """Remove the session cookie."""
+    _sessions.pop(_session_key(request), None)
     response.delete_cookie(key=COOKIE_NAME)
     return response
 
@@ -151,4 +150,4 @@ async def verify_csrf_token(request: Request) -> bool:
         return False
     form = await request.form()
     form_token = str(form.get("_csrf", ""))
-    return hmac.compare_digest(cookie_token, form_token)
+    return hmac.compare_digest(cookie_token.encode(), form_token.encode())

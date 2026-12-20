@@ -75,11 +75,11 @@ async def send_to_telegram(
             if data.get("ok"):
                 logger.info(f"Telegram: sent to {chat_id} (no HTML) for group {group_id}")
                 return True
-            logger.error(f"Telegram API error for group {group_id}: {data}")
+            logger.error(f"Telegram API error for group {group_id}")
             return False
 
     except Exception as e:
-        logger.error(f"Telegram send failed for group {group_id}: {e}")
+        logger.error(f"Telegram send failed for group {group_id}: {type(e).__name__}")
         return False
 
 
@@ -110,7 +110,7 @@ async def notify_admin_telegram(group_id: int, text: str) -> bool:
             })
         return bool(resp.json().get("ok"))
     except Exception as e:
-        logger.warning(f"Telegram admin notify failed for group {group_id}: {e}")
+        logger.warning(f"Telegram admin notify failed for group {group_id}: {type(e).__name__}")
         return False
 
 

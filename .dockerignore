@@ -1,0 +1,14 @@
+**
+!requirements.txt
+!requirements.lock
+!core/
+!core/*.py
+!web/
+!web/**/*.py
+!database/
+!database/*.py
+!tasks/
+!tasks/*.py
+!handlers/
+!handlers/*.py
+!main.py

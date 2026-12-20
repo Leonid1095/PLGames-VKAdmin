@@ -4,6 +4,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     # VK Bot (legacy single-group mode)
     VK_TOKEN: str = ""
+    LEGACY_CALLBACK_SECRET: str = ""
     VK_GROUP_ID: str = "0"
     OWNER_VK_ID: str = "0"
 
@@ -32,18 +33,24 @@ class Settings(BaseSettings):
     # Security
     ENCRYPTION_KEY: str = ""  # Fernet key for encrypting tokens
     # JWT_SECRET = cryptographic signing root for Mini App session tokens.
-    # Keep it high-entropy and secret. The dashboard password and the session
-    # cookie seed are now SEPARATE settings (below) so one leak ≠ all leaked.
+    # Dashboard sessions are random and independent of JWT_SECRET.
     JWT_SECRET: str = "change-me-to-random-secret"
-    DASHBOARD_PASSWORD: str = ""  # dashboard login password (falls back to JWT_SECRET if unset)
-    SESSION_SECRET: str = ""  # seed for the dashboard session cookie (falls back to JWT_SECRET)
+    DASHBOARD_PASSWORD: str = ""
     API_KEY: str = ""  # API key for public API endpoints
 
     # Callback API hardening (S4). When True, events for a group are rejected
     # unless the request carries the exact stored secret_key (fail-CLOSED).
-    # Keep False until VK Callback API is configured WITH a secret, otherwise
-    # legitimate events without a secret would be dropped during setup.
-    CALLBACK_REQUIRE_SECRET: bool = False
+    # Confirmation uses a separate path. Require a secret for regular events.
+    CALLBACK_REQUIRE_SECRET: bool = True
+
+    MCP_CLIENTS: dict[str, dict] = {}
+    MCP_LOCAL_GRANT: str = ""
+    MCP_ISSUER: str = ""
+    MCP_JWKS_URL: str = ""
+    API_CLIENTS: dict[str, dict] = {}
+    API_GROUP_IDS: str = ""
+    GITHUB_REPOS: str = ""
+    SCHEDULER_ENABLED: bool = True
 
     # Image search (free, 200 req/hr)
     PEXELS_API_KEY: str = ""
@@ -81,7 +88,7 @@ def validate_critical_settings() -> None:
     if not settings.DASHBOARD_PASSWORD:
         import warnings
         warnings.warn(
-            "DASHBOARD_PASSWORD is not set — the dashboard login falls back to JWT_SECRET. "
+            "DASHBOARD_PASSWORD is not set — dashboard login is disabled. "
             "Set a separate DASHBOARD_PASSWORD so the typed password isn't your signing secret.",
             stacklevel=2,
         )

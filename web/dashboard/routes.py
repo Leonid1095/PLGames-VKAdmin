@@ -26,6 +26,8 @@ router = APIRouter()
 def _require_auth(request: Request):
     """Returns RedirectResponse to login if not authenticated, else None."""
     if not is_authenticated(request):
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return JSONResponse({"error": "Войдите заново"}, 401)
         return RedirectResponse("/dashboard/login", status_code=303)
     return None
 
@@ -79,6 +81,76 @@ SETTINGS_SCHEMA = [
         ],
     },
 ]
+
+
+SETTINGS_SCHEMA.extend(
+    [
+        dict(
+            title="ИИ-профиль группы",
+            icon="",
+            settings=[
+                dict(
+                    key="ai_faq",
+                    label="Ответы на частые вопросы",
+                    description="База знаний для ЛС и комментариев",
+                    type="textarea",
+                    default="",
+                ),
+                dict(
+                    key="reply_to_comments",
+                    label="Ответы на комментарии",
+                    description="Не влияет на модерацию",
+                    type="toggle",
+                    default="true",
+                ),
+            ],
+        ),
+        dict(
+            title="Автопостинг",
+            icon="",
+            settings=[
+                dict(
+                    key="content_verbatim",
+                    label="Публиковать дословно",
+                    description="Заголовок, текст источника и ссылка без пересказа",
+                    type="toggle",
+                    default="false",
+                ),
+                dict(
+                    key="autopost_interval_hours",
+                    label="Интервал в часах",
+                    description="Между публикациями из источников, от 1 до 720",
+                    type="text",
+                    default="6",
+                ),
+                dict(
+                    key="content_max_age_days",
+                    label="Возраст материала в днях",
+                    description="0 отключает проверку возраста",
+                    type="text",
+                    default="14",
+                ),
+            ],
+        ),
+    ]
+)
+
+
+def valid_setting(key, value):
+    field = next((f for section in SETTINGS_SCHEMA for f in section["settings"] if f["key"] == key), None)
+    if not field or len(value) > 4000:
+        return False
+    if field["type"] == "toggle":
+        return value in ("true", "false")
+    if field["type"] == "select":
+        return value in dict(field["options"])
+    if key in ("autopost_interval_hours", "content_max_age_days"):
+        return (
+            value.isdecimal()
+            and len(value) <= 4
+            and (1 if key == "autopost_interval_hours" else 0) <= int(value) <= 720
+        )
+    return True
 
 
 def _base_html(title: str, content: str) -> str:
@@ -212,7 +284,7 @@ function ajaxSubmit(form) {{
         body: data,
         headers: {{'X-Requested-With': 'XMLHttpRequest'}}
     }}).then(function(r) {{
-        if (r.ok) showToast();
+        if (r.ok && !r.redirected) showToast();
         else showToast('Ошибка');
     }}).catch(function() {{ showToast('Ошибка сети'); }});
     return false;
@@ -273,7 +345,7 @@ async def login_submit(request: Request):
     form = await request.form()
     password = str(form.get("password", ""))
 
-    if hmac.compare_digest(password, get_dashboard_password()):
+    if get_dashboard_password() and hmac.compare_digest(password.encode(), get_dashboard_password().encode()):
         record_login_success(request)
         response = RedirectResponse("/dashboard", status_code=303)
         set_auth_cookie(response)
@@ -286,7 +358,7 @@ async def login_submit(request: Request):
 @router.get("/dashboard/logout")
 async def logout(request: Request):
     response = RedirectResponse("/dashboard/login", status_code=303)
-    clear_auth_cookie(response)
+    clear_auth_cookie(response, request)
     return response
 
 
@@ -333,12 +405,13 @@ async def dashboard_home(request: Request):
         # Пустой confirmation_code = подключение не завершилось (VK выдал
         # отозванный токен): бот в такой группе мёртв, честно показываем это
         # и предлагаем переподключить вместо зелёного «Работает».
-        if g.confirmation_code:
-            status_badge = '<span class="badge badge-green">Работает</span>'
+        if g.callback_state == "configured":
+            status_badge = '<span class="badge badge-green">Callback настроен</span>'
             reconnect_btn = ""
         else:
-            status_badge = ('<span class="badge" style="background:#fdecea;color:#c62828;">'
-                            'Нет доступа</span>')
+            status_badge = (
+                '<span class="badge" style="background:#fdecea;color:#c62828;">Проверьте Callback</span>'
+            )
             reconnect_btn = (f'<a href="/api/vk/oauth?group_ids={g.group_id}" '
                              'class="btn btn-sm">Переподключить</a>')
         groups_html += f"""
@@ -444,7 +517,7 @@ async def group_settings_page(request: Request, group_id: int):
     else:
         status_items.append('<span style="color:#e65100;">Напишите боту в ЛС для настройки</span>')
     if ai_desc:
-        status_items.append(f'<span style="color:#2e7d32;">ИИ настроен</span>')
+        status_items.append('<span style="color:#2e7d32;">ИИ настроен</span>')
     else:
         status_items.append('<span style="color:#999;">ИИ: ожидает настройки</span>')
     status_items.append(f'Источников контента: {len(sources)}')
@@ -459,7 +532,14 @@ async def group_settings_page(request: Request, group_id: int):
     </div>
     """
 
+    from database.service import unresolved
+
     keys_html = await _render_keys_card(group_id, csrf)
+    keys_html += await _needs_review(group_id, csrf)
+    for case in await unresolved(group_id):
+        keys_html += f"""<div class="card">Обращение #{case.id} от {escape(case.user_name)} · {escape(case.reason)}
+            <form method="post" action="/dashboard/group/{group_id}/resolve/{case.id}">{csrf}
+            <button type="submit" class="btn btn-sm">Закрыть обращение</button></form></div>"""
     stats_html = await _render_wall_stats(group_id, csrf, request.query_params.get("stats", ""))
 
     # ── Hint card ──
@@ -511,15 +591,19 @@ def _admin_key_actions(group_id: int, state: str, csrf: str) -> str:
             f'<button type="submit" class="btn btn-sm" style="background:#c62828;">Отключить</button>'
             f'</form>'
         )
+    extra = _admin_key_actions(group_id, "ok", csrf) if state == "fail" else ""
     label = "Подключить заново" if state == "fail" else "Подключить"
     # VK ID нашему приложению даёт только базовые права (25.09.2026) — ключ
     # с wall/photos/groups выдаёт мини-приложение (кнопка «🔑» на первом экране).
     if app_config.VK_MINIAPP_ID:
         href = f"https://vk.com/app{app_config.VK_MINIAPP_ID}"
-        return (f'<div style="margin-top:6px;"><a href="{href}" target="_blank" rel="noopener" '
-                f'class="btn btn-sm">{label} в мини-приложении</a></div>')
-    return (f'<div style="margin-top:6px;"><a href="/api/vk/admin-oauth" class="btn btn-sm">'
-            f'{label}</a></div>')
+        return extra + (
+            f'<div style="margin-top:6px;"><a href="{href}" target="_blank" rel="noopener" '
+            f'class="btn btn-sm">{label} в мини-приложении</a></div>'
+        )
+    return extra + (
+        f'<div style="margin-top:6px;"><a href="/api/vk/admin-oauth" class="btn btn-sm">{label}</a></div>'
+    )
 
 
 async def _render_keys_card(group_id: int, csrf: str) -> str:
@@ -684,6 +768,8 @@ async def update_group_setting(request: Request, group_id: int):
     if redirect:
         return redirect
     if not await verify_csrf_token(request):
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return JSONResponse({"error": "Обновите страницу"}, 403)
         return RedirectResponse(f"/dashboard/group/{group_id}", status_code=303)
     form = await request.form()
     key = str(form.get("key", "")).strip()
@@ -694,8 +780,9 @@ async def update_group_setting(request: Request, group_id: int):
     value = values[-1] if values else ""
     value = str(value).strip()
 
-    if key:
-        await set_setting(group_id, key, value)
+    if not await get_group(group_id) or not valid_setting(key, value):
+        return JSONResponse({"error": "Проверьте группу и значение"}, 400)
+    await set_setting(group_id, key, value)
 
     if request.headers.get("X-Requested-With") == "XMLHttpRequest":
         return JSONResponse({"ok": True})
@@ -709,6 +796,8 @@ async def disconnect_group_admin_key(request: Request, group_id: int):
     if redirect:
         return redirect
     if not await verify_csrf_token(request):
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return JSONResponse({"error": "Обновите страницу"}, 403)
         return RedirectResponse(f"/dashboard/group/{group_id}", status_code=303)
     await disconnect_admin_key(group_id)
     return RedirectResponse(f"/dashboard/group/{group_id}?msg=saved", status_code=303)
@@ -720,6 +809,8 @@ async def refresh_group_analytics(request: Request, group_id: int):
     if redirect:
         return redirect
     if not await verify_csrf_token(request):
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            return JSONResponse({"error": "Обновите страницу"}, 403)
         return RedirectResponse(f"/dashboard/group/{group_id}", status_code=303)
     if not await get_group(group_id):
         return RedirectResponse("/dashboard", status_code=303)
@@ -738,3 +829,91 @@ async def disconnect_group(request: Request, group_id: int):
         return RedirectResponse("/dashboard", status_code=303)
     await deactivate_group(group_id)
     return RedirectResponse("/dashboard", status_code=303)
+
+
+@router.post("/dashboard/group/{group_id}/resolve/{case_id}")
+async def close_case(request: Request, group_id: int, case_id: int):
+    from database.engine import async_session
+    from database.models import Escalation
+    from sqlalchemy import update
+
+    if not is_authenticated(request) or not await verify_csrf_token(request):
+        return JSONResponse({"error": "Нет доступа"}, 403)
+    async with async_session.begin() as s:
+        await s.execute(
+            update(Escalation)
+            .where(Escalation.group_id == group_id, Escalation.id == case_id)
+            .values(resolved=True)
+        )
+    return RedirectResponse(f"/dashboard/group/{group_id}", 303)
+
+
+async def _needs_review(group_id, csrf):
+    from database.engine import async_session
+    from database.models import ScheduledPost, SuggestedPost, CallbackEvent
+    from sqlalchemy import select, func
+
+    result = []
+    async with async_session() as s:
+        for model, kind, label in (
+            (ScheduledPost, "post", "Публикация"),
+            (SuggestedPost, "suggestion", "Предложение"),
+        ):
+            rows = await s.scalars(
+                select(model)
+                .where(model.group_id == group_id, model.status == "uncertain")
+                .order_by(model.id)
+                .limit(50)
+            )
+            for row in rows:
+                result.append(f"""<div class="card">{label} #{row.id}. Проверьте стену VK.
+                    <p style="white-space:pre-wrap;overflow-wrap:anywhere">{escape(row.text)}</p>
+                    <form method="post" action="/dashboard/group/{group_id}/reconcile/{kind}/{row.id}">
+                    {csrf}<input name="vk_post_id" type="number" min="1" placeholder="ID на стене VK">
+                    <button class="btn btn-sm" name="result" value="published">Отметить опубликованным</button>
+                    <button class="btn btn-sm" name="result" value="cancelled">Закрыть без повтора</button>
+                    </form></div>""")
+        count = await s.scalar(
+            select(func.count())
+            .select_from(CallbackEvent)
+            .where(CallbackEvent.group_id == group_id, CallbackEvent.status == "uncertain")
+        )
+        if count:
+            result.append(
+                f'<div class="card">Событий VK с неизвестным результатом — {count}. Проверьте журнал.</div>'
+            )
+    return "".join(result)
+
+
+@router.post("/dashboard/group/{group_id}/reconcile/{kind}/{row_id}")
+async def reconcile(request: Request, group_id: int, kind: str, row_id: int):
+    from database.engine import async_session
+    from database.models import ScheduledPost, SuggestedPost
+    from sqlalchemy import update
+    from datetime import datetime, timezone
+
+    if not is_authenticated(request) or not await verify_csrf_token(request):
+        return JSONResponse({"error": "Нет доступа"}, 403)
+    form = await request.form()
+    model = {"post": ScheduledPost, "suggestion": SuggestedPost}.get(kind)
+    status = form.get("result")
+    if not model or status not in {"published", "cancelled"}:
+        return JSONResponse({"error": "Проверьте действие"}, 400)
+    values = {"status": status}
+    if status == "published":
+        try:
+            pid = int(form.get("vk_post_id", ""))
+            if not 0 < pid < 2**63:
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"error": "Укажите ID публикации"}, 400)
+        values["vk_post_id"] = pid
+    if kind == "suggestion":
+        values["reviewed_at"] = datetime.now(timezone.utc)
+    async with async_session.begin() as s:
+        await s.execute(
+            update(model)
+            .where(model.id == row_id, model.group_id == group_id, model.status == "uncertain")
+            .values(**values)
+        )
+    return RedirectResponse(f"/dashboard/group/{group_id}", 303)

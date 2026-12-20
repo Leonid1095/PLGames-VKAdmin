@@ -25,6 +25,7 @@ if _is_sqlite:
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.execute("PRAGMA busy_timeout=30000")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
 async_session = async_sessionmaker(
@@ -37,21 +38,39 @@ def _apply_light_migrations(conn):
     own (it never ALTERs existing tables). Safe to run on every startup."""
     if not _is_sqlite:
         return
-    rows = conn.exec_driver_sql("PRAGMA table_info(scheduled_posts)").fetchall()
-    cols = {r[1] for r in rows}
-    if "attempts" not in cols:
-        conn.exec_driver_sql(
-            "ALTER TABLE scheduled_posts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
-        )
-        logger.info("Migration: added scheduled_posts.attempts column.")
+    additions = {
+        "groups": {"callback_state": "TEXT DEFAULT 'unknown'"},
+        "scheduled_posts": {
+            "attempts": "INTEGER NOT NULL DEFAULT 0",
+            "claimed_at": "DATETIME",
+            "claim_id": "TEXT",
+            "content_hash": "TEXT",
+        },
+        "suggested_posts": {"claimed_at": "DATETIME", "vk_post_id": "BIGINT"},
+        "user_contexts": {"human_mode_until": "DATETIME"},
+        "content_sources": {"last_success_at": "DATETIME", "last_result": "TEXT"},
+        "content_tasks": {"last_attempt_at": "DATETIME"},
+        "newsletters": {"offset": "INTEGER DEFAULT 0"},
+        "escalations": {"notified": "BOOLEAN DEFAULT 1", "peer_id": "BIGINT"},
+    }
+    for table, fields in additions.items():
+        cols = {r[1] for r in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
+        # Legacy campaigns have no per-recipient receipts. Never replay a partial send.
+        if table=="newsletters" and "offset" not in cols:
+            conn.exec_driver_sql("UPDATE newsletters SET status='uncertain' WHERE status='sending'")
+        for field, definition in fields.items():
+            if field not in cols:
+                conn.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN "{field}" {definition}')
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_material ON scheduled_posts(group_id, content_hash)"
+    )
+    from core.crypto import encrypt_token
 
-    rows = conn.exec_driver_sql("PRAGMA table_info(user_contexts)").fetchall()
-    cols = {r[1] for r in rows}
-    if "human_mode_until" not in cols:
-        conn.exec_driver_sql(
-            "ALTER TABLE user_contexts ADD COLUMN human_mode_until DATETIME"
-        )
-        logger.info("Migration: added user_contexts.human_mode_until column.")
+    for row_id, raw in conn.exec_driver_sql(
+        "SELECT id, value FROM settings WHERE key IN ('widget_token','telegram_bot_token') "
+        "AND value != '' AND value NOT LIKE 'enc:%'"
+    ).fetchall():
+        conn.exec_driver_sql("UPDATE settings SET value=? WHERE id=?", ("enc:" + encrypt_token(raw), row_id))
 
 
 async def init_db():

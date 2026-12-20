@@ -9,11 +9,16 @@ from vkbottle import API
 
 from core.crypto import decrypt_token
 from core.telegram import send_to_telegram
-from core.text_guard import is_llm_failure, is_publishable as _is_publishable
+from core.text_guard import is_delivery_error, is_publishable as _is_publishable
 from tasks.content_parser import fetch_and_schedule
 from database.service import (
-    get_all_active_groups, get_setting, set_setting,
-    claim_due_posts, reset_stale_publishing, mark_post_published, mark_post_failed,
+    get_all_active_groups,
+    get_setting,
+    set_setting,
+    claim_due_posts,
+    reset_stale_publishing,
+    finish_claim,
+    get_group,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,14 +34,14 @@ async def _autopost_job():
     No content sources or nothing new → bot stays silent. We never publish
     "filler" themed posts just to keep the schedule going.
     """
-    from database.service import get_content_sources
+    from database.service import get_content_sources, has_parsed_pending
 
     groups = await get_all_active_groups()
 
     for group in groups:
         try:
             enabled = (await get_setting(group.group_id, "autopost_enabled", "false")).lower()
-            if enabled != "true":
+            if enabled != "true" or await has_parsed_pending(group.group_id):
                 continue
 
             try:
@@ -48,24 +53,31 @@ async def _autopost_job():
             if last_post_str:
                 try:
                     last_post_time = datetime.fromisoformat(last_post_str)
+                    if not last_post_time.tzinfo:
+                        last_post_time = last_post_time.replace(tzinfo=timezone.utc)
                     elapsed = (datetime.now(timezone.utc) - last_post_time).total_seconds() / 3600
-                    # _last_autopost пишется в конце сбора, на секунды позже
-                    # часовой проверки: без запаса интервал 6 ч выходил в 7
-                    if elapsed < interval_hours - 0.25:
+                    # Permit one scheduler tick of jitter.
+                    if elapsed < interval_hours - 1 / 60:
                         continue
                 except ValueError:
                     pass
 
+            try:
+                last_attempt = datetime.fromisoformat(await get_setting(group.group_id, "_last_scan"))
+                if datetime.now(timezone.utc) - last_attempt < timedelta(minutes=59):
+                    continue
+            except (TypeError, ValueError):
+                pass
             sources = await get_content_sources(group.group_id)
             if not sources:
                 # Nothing to draw from — don't invent a post.
                 continue
 
             logger.info(f"Auto-post: fetching sources for group {group.group_id}...")
+            await set_setting(group.group_id, "_last_scan", datetime.now(timezone.utc).isoformat())
             count = await fetch_and_schedule(group.group_id)
 
             if count > 0:
-                await set_setting(group.group_id, "_last_autopost", datetime.now(timezone.utc).isoformat())
                 logger.info(f"Auto-post: scheduled {count} posts for group {group.group_id}")
             else:
                 logger.info(f"Auto-post: no fresh content for group {group.group_id}, staying silent")
@@ -105,18 +117,29 @@ async def _scheduled_posts_job():
             for p in group_posts:
                 # Заглушка сбоя ИИ, попавшая в план (schedule_post с генерацией),
                 # на стену не идёт — и повторять её бессмысленно.
-                if is_llm_failure(p.text):
+                if is_delivery_error(p.text):
                     logger.error(f"Scheduled post #{p.id} holds an LLM failure text — not publishing")
-                    await mark_post_failed(p.id, max_attempts=1)
+                    await finish_claim(p, "failed")
                     continue
                 try:
+                    if not await get_group(gid) or (
+                        (p.source == "parsed" or p.source.startswith("task:"))
+                        and await get_setting(gid, "autopost_enabled") != "true"
+                    ):
+                        await finish_claim(p, "pending")
+                        continue
                     attachments = p.attachments or ""
-                    post_kwargs = {"owner_id": -gid, "message": p.text}
+                    post_kwargs = {"owner_id": -gid, "message": p.text, "guid": f"vkadmin-{gid}-{p.id}"}
                     if attachments:
                         post_kwargs["attachments"] = attachments
                     result = await api.wall.post(**post_kwargs)
                     vk_post_id = result.post_id if result else 0
-                    await mark_post_published(p.id, vk_post_id)
+                    if not vk_post_id:
+                        await finish_claim(p, "uncertain")
+                        continue
+                    await finish_claim(p, "published", vk_post_id)
+                    if p.source == "parsed":
+                        await set_setting(gid, "_last_autopost", datetime.now(timezone.utc).isoformat())
                     logger.info(f"Scheduled post #{p.id} published for group {gid}")
 
                     # Cross-post to Telegram
@@ -127,7 +150,7 @@ async def _scheduled_posts_job():
 
                 except Exception as e:
                     logger.error(f"Failed to publish scheduled post #{p.id}: {e}")
-                    await mark_post_failed(p.id)
+                    await finish_claim(p, "retry" if getattr(e, "code", None) else "uncertain")
         except Exception as e:
             logger.error(f"Scheduled posts error for group {gid}: {e}")
 
@@ -136,7 +159,6 @@ async def _scheduled_posts_job():
 
 async def _content_tasks_job():
     """Check and execute scheduled content tasks (patch notes, articles, etc.)."""
-    from datetime import timedelta
     from croniter import croniter
     from core.content_writer import write_article
     from core.images import find_and_upload_image
@@ -150,8 +172,16 @@ async def _content_tasks_job():
 
     for task in tasks:
         try:
-            # Check if it's time to run this task
-            cron = croniter(task.schedule_cron, task.last_run_at or (now - timedelta(days=30)))
+            if task.task_type not in {"article", "digest"}:
+                await delete_content_task(task.id, task.group_id)
+                continue
+            if (
+                not await get_group(task.group_id)
+                or await get_setting(task.group_id, "autopost_enabled") != "true"
+                or not task.source_url.strip()
+            ):
+                continue
+            cron = croniter(task.schedule_cron, task.last_attempt_at or task.last_run_at or task.created_at)
             next_run = cron.get_next(datetime)
             # Make next_run timezone-aware if it isn't
             if next_run.tzinfo is None:
@@ -160,7 +190,14 @@ async def _content_tasks_job():
             if next_run > now:
                 continue
 
-            logger.info(f"Content task #{task.id} '{task.name}' running for group {task.group_id}...")
+            from database.engine import async_session
+            from database.models import ContentTask
+            from sqlalchemy import update
+
+            async with async_session.begin() as s:
+                await s.execute(
+                    update(ContentTask).where(ContentTask.id == task.id).values(last_attempt_at=now)
+                )
 
             # Generate content based on task type.
             # patch_notes (GitHub commits) was removed — it produced "Нет коммитов"
@@ -179,16 +216,7 @@ async def _content_tasks_job():
                     instruction=task.instruction or "Напиши дайджест новостей за неделю",
                     length="medium",
                 )
-            else:
-                # Исполнителя для такого типа нет (patch_notes удалён) — задача
-                # никогда не выполнится; выключаем, а не повторяем каждые 30 мин.
-                logger.warning(
-                    f"Content task #{task.id} has unknown type {task.task_type!r} — deactivating"
-                )
-                await delete_content_task(task.id, task.group_id)
-                continue
-
-            if _is_publishable(text):
+            if _is_publishable(text) and len(text) <= 4000:
                 # Try to find and upload a relevant image
                 attachment = ""
                 try:
@@ -201,8 +229,8 @@ async def _content_tasks_job():
                 except Exception as img_err:
                     logger.warning(f"Image upload failed for task #{task.id}: {img_err}")
 
-                # Schedule for publication in 10 minutes
-                scheduled_at = now + timedelta(minutes=10)
+                # Schedule for the next publisher tick
+                scheduled_at = now
                 await create_scheduled_post(
                     group_id=task.group_id,
                     text=text,
@@ -210,11 +238,10 @@ async def _content_tasks_job():
                     source=f"task:{task.name}",
                     attachments=attachment,
                 )
+                await update_content_task_run(task.id)
                 logger.info(f"Content task #{task.id} generated post for group {task.group_id}")
             else:
-                logger.warning(f"Content task #{task.id} produced no publishable post: {(text or '')[:100]!r}")
-
-            await update_content_task_run(task.id)
+                logger.warning(f"Content task #{task.id} produced no publishable post")
 
         except Exception as e:
             logger.error(f"Content task #{task.id} error: {e}")
@@ -240,6 +267,10 @@ async def _widget_refresh_job():
 
 async def _admin_key_reminder_job():
     from core.admin_key import remind_expiring_keys
+    from core.admin_key import _alert_dead
+
+    for group in await get_all_active_groups():
+        await _alert_dead(group.group_id)
     sent = await remind_expiring_keys()
     if sent:
         logger.info(f"Admin key reminders sent: {sent}")
@@ -272,11 +303,11 @@ async def _get_member_count(api, group_id: int) -> int | None:
         return None
 
 
-async def _admin_digest(api, group_id: int, admin_vk_id: int, joins: int, leaves: int) -> None:
+async def _admin_digest(api, group_id: int, admin_vk_id: int, joins: int, leaves: int) -> bool:
     from database.service import get_post_analytics, get_escalations_since, count_active_dialogs
     analytics = await get_post_analytics(group_id, limit=20)
 
-    lines = ["📊 Сводка по группе за сутки:"]
+    lines = ["📊 Сводка по группе. Реакции накопительные, участники с прошлой сводки."]
     if analytics:
         total_likes = sum(a.likes or 0 for a in analytics)
         total_views = sum(a.views or 0 for a in analytics)
@@ -296,26 +327,30 @@ async def _admin_digest(api, group_id: int, admin_vk_id: int, joins: int, leaves
     since = datetime.now(timezone.utc) - timedelta(hours=24)
     dialogs = await count_active_dialogs(group_id, since)
     escalations = await get_escalations_since(group_id, since)
-    unresolved = [e for e in escalations if not e.resolved]
+    from database.service import unresolved as open_cases
+
+    unresolved = await open_cases(group_id)
     if dialogs:
-        lines.append(f"• Диалогов с ботом: {dialogs}")
-    if escalations:
-        lines.append(f"• Звали человека: {len(escalations)} (не закрыто: {len(unresolved)})")
+        lines.append(f"• Диалогов за сутки: {dialogs}")
+    if escalations or unresolved:
+        lines.append(f"• Звали человека за сутки: {len(escalations)} (не закрыто: {len(unresolved)})")
         for e in unresolved[:5]:
             lines.append(f"   — {e.user_name} (vk.com/id{e.vk_id}): {e.reason[:60]}")
 
-    if not analytics and joins == 0 and leaves == 0 and dialogs == 0 and not escalations:
-        return  # nothing worth pinging the admin about
+    if not analytics and joins == 0 and leaves == 0 and dialogs == 0 and not escalations and not unresolved:
+        return True  # nothing worth pinging the admin about
 
     try:
-        await api.messages.send(user_id=admin_vk_id, message="\n".join(lines), random_id=0)
+        if not await api.messages.send(user_id=admin_vk_id, message="\n".join(lines), random_id=0):
+            return False
         logger.info(f"Admin digest sent to {admin_vk_id} for group {group_id}")
+        return True
     except Exception as e:
         logger.warning(f"Admin digest DM failed for group {group_id}: {e}")
 
 
 async def _milestone_post(api, group_id: int, count: int | None) -> None:
-    if not count:
+    if not count or await get_setting(group_id, "autopost_enabled") != "true":
         return
     reached = _last_milestone_reached(count)
     if reached == 0:
@@ -374,14 +409,20 @@ async def _daily_summary_job():
             api = API(token=token)
 
             state = await take_daily_membership_state(group.group_id)
-            await _admin_digest(
-                api, group.group_id, group.admin_vk_id,
-                state["joins"], state["leaves"],
+            delivered = await _admin_digest(
+                api,
+                group.group_id,
+                group.admin_vk_id,
+                state["joins"],
+                state["leaves"],
             )
             count = await _get_member_count(api, group.group_id)
             await _milestone_post(api, group.group_id, count)
 
-            await set_setting(group.group_id, "_last_daily_summary", now.isoformat())
+            if delivered:
+                from database.service import commit_digest
+
+                await commit_digest(group.group_id, state, now.isoformat())
         except Exception as e:
             logger.error(f"Daily summary failed for group {group.group_id}: {e}")
 
@@ -392,18 +433,30 @@ async def _daily_summary_job():
 # ─── Scheduler startup ──────────────────────────────────────────────────────
 
 async def start_scheduler():
-    # Auto-posting: check every hour
+    from web.vk_callback import drain_events
+    from core.escalation import retry_notifications
+
+    scheduler.add_job(drain_events, "interval", seconds=15, id="callbacks", replace_existing=True)
+    scheduler.add_job(retry_notifications, "interval", minutes=10, id="alerts", replace_existing=True)
+    from tasks.newsletter import run_newsletters
+
+    scheduler.add_job(
+        run_newsletters, "interval", minutes=1, id="newsletters", replace_existing=True, max_instances=1
+    )
+    # Check every 5 minutes. An empty feed is polled no more than hourly.
     scheduler.add_job(
         _autopost_job,
-        trigger=IntervalTrigger(hours=1),
-        id="autopost", replace_existing=True,
+        trigger=IntervalTrigger(minutes=5),
+        id="autopost",
+        replace_existing=True,
     )
 
-    # Scheduled posts: check every 5 minutes
+    # Scheduled posts: check every minute
     scheduler.add_job(
         _scheduled_posts_job,
-        trigger=IntervalTrigger(minutes=5),
-        id="scheduled_posts", replace_existing=True,
+        trigger=IntervalTrigger(minutes=1),
+        id="scheduled_posts",
+        replace_existing=True,
     )
 
     # Content tasks: check every 30 minutes
@@ -447,7 +500,7 @@ async def start_scheduler():
 
     scheduler.start()
     logger.info(
-        "Scheduler started: autopost(1h), scheduled_posts(5m), "
+        "Scheduler started: autopost(5m), scheduled_posts(1m), "
         "content_tasks(30m), analytics(1h), widgets(1h), admin_key_reminder(1h), "
         "daily_summary(1h/once-a-day from 10:00 MSK)"
     )

@@ -140,7 +140,7 @@ async def test_dead_key_is_reported_once_and_no_longer_used(db, monkeypatch, not
 
     assert len(notes) == 1
     assert "Подключить" in notes[0][1]
-    assert "invalid access_token" in await get_setting(GID, "admin_key_error")
+    assert "ошибка авторизации 5" in await get_setting(GID, "admin_key_error")
     assert await admin_key.get_admin_api(GID) is None
 
 

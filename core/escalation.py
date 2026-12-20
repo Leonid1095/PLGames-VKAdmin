@@ -50,8 +50,8 @@ async def notify_managers(ctx: GroupContext, note: str) -> int:
     notified = 0
     for mid in await _get_manager_ids(ctx):
         try:
-            await ctx.api.messages.send(user_id=mid, message=note, random_id=0)
-            notified += 1
+            if await ctx.api.messages.send(user_id=mid, message=note, random_id=0):
+                notified += 1
         except Exception as e:
             # У менеджера может не быть диалога с группой — best-effort.
             logger.warning(f"notify: can't DM manager {mid} of group {ctx.group_id}: {e}")
@@ -70,6 +70,7 @@ async def escalate_to_admin(
     user_id: int,
     reason: str,
     urgency: str = "normal",
+    peer_id=None,
 ) -> str:
     """Позвать человека в диалог: записать эскалацию, оповестить менеджеров
     (ЛС от имени группы + опционально Telegram), включить режим тишины бота.
@@ -86,31 +87,59 @@ async def escalate_to_admin(
     except Exception:
         pass
 
-    await create_escalation(ctx.group_id, user_id, user_name, reason, urgency)
+    case_id = await create_escalation(ctx.group_id, user_id, user_name, reason, urgency, peer_id)
+    if await _notify_case(ctx, case_id):
+        return "Позвал живого админа. Уведомление отправлено."
+    return "Заявка записана. Уведомить админа пока не удалось, попробую ещё раз."
 
-    mark = "🔴" if urgency == "high" else "🟡"
+
+async def _notify_case(ctx, case_id):
+    from database.engine import async_session
+    from database.models import Escalation
+
+    async with async_session() as s:
+        row = await s.get(Escalation, case_id)
+    if not row or row.resolved or row.notified or row.group_id != ctx.group_id:
+        return False
+    chat = (row.peer_id or 0) >= 2_000_000_000
+    sel = f"c{row.peer_id - 2_000_000_000}" if chat else str(row.vk_id)
     note = (
-        f"{mark} Нужен живой админ\n"
-        f"Кто: {user_name} (vk.com/id{user_id})\n"
-        f"Причина: {reason}\n"
-        f"Диалог: https://vk.com/gim{ctx.group_id}?sel={user_id}\n\n"
-        f"Бот молчит в этом диалоге {HANDOFF_HOURS} ч. "
-        f"Вернуть его раньше: напишите мне «продолжай с {user_id}»."
+        f"Нужен админ ({row.urgency}). Заявка #{case_id}\n{row.user_name} (vk.com/id{row.vk_id})\n"
+        f"{row.reason}\nhttps://vk.com/gim{ctx.group_id}?sel={sel}"
     )
-
-    notified = await notify_managers(ctx, note)
-
-    until = datetime.now(timezone.utc) + timedelta(hours=HANDOFF_HOURS)
-    await set_human_mode(ctx.group_id, user_id, until)
-
-    logger.info(
-        f"[ESCALATION] group={ctx.group_id} user={user_id} urgency={urgency} "
-        f"notified={notified} reason={reason[:80]!r}"
-    )
-
-    if notified:
-        return (
-            "Позвал живого админа — он увидит диалог и ответит вам здесь. "
-            "Я пока не вмешиваюсь, чтобы не мешать."
+    if not await notify_managers(ctx, note):
+        return False
+    async with async_session.begin() as s:
+        current = await s.get(Escalation, case_id)
+        current.notified = True
+        if current.resolved:
+            return True
+    if not chat:
+        await set_human_mode(
+            ctx.group_id,
+            row.vk_id,
+            datetime.now(timezone.utc) + timedelta(hours=HANDOFF_HOURS),
+            extend_only=True,
         )
-    return "Оставил заявку живому админу — он ответит здесь, как только увидит."
+    return True
+
+
+async def retry_notifications():
+    from database.engine import async_session
+    from database.models import Escalation
+    from sqlalchemy import select
+    from web.vk_callback import _build_context
+
+    async with async_session() as s:
+        rows = list(
+            await s.scalars(
+                select(Escalation).where(
+                    Escalation.resolved.is_(False),
+                    Escalation.notified.is_(False),
+                    Escalation.created_at < datetime.now(timezone.utc) - timedelta(minutes=5),
+                )
+            )
+        )
+    for row in rows:
+        if ctx := await _build_context(row.group_id):
+            await _notify_case(ctx, row.id)

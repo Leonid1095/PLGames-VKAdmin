@@ -149,19 +149,27 @@ async def _owner_of(token: str) -> str:
 
 async def _check_admin_key(group_id: int) -> KeyStatus:
     status = KeyStatus(
-        key="admin", title="Личный ключ админа",
+        key="admin",
+        title="Личный ключ админа",
         purpose="фото к постам, удаление нарушений, баны, закрепы",
         state="off",
-        detail="не подключён — ключ сообщества VK эти действия не пускает, "
-               "бот присылает админу ссылку",
-        where=(f"мини-приложение ВКонтакте https://vk.com/app{settings.VK_MINIAPP_ID} → "
-               "«🔑 Личный ключ админа» → «Подключить» (с компьютера или телефона)"),
+        detail="не подключён — ключ сообщества VK эти действия не пускает, бот присылает админу ссылку",
+        where=(
+            f"мини-приложение ВКонтакте {admin_key.MINIAPP_URL} → "
+            "«🔑 Личный ключ админа» → «Подключить» (с компьютера или телефона)"
+        ),
     )
+    if not settings.VK_MINIAPP_ID:
+        status.where = "Панель → Ключи и доступы → Подключить"
     token = await admin_key.admin_token(group_id)
     if not token:
         return status
-    status.where = (f"переподключить — https://vk.com/app{settings.VK_MINIAPP_ID} → «🔑» → «Подключить»; "
-                    "полностью отозвать доступ — VK: Настройки → Приложения")
+    status.where = (
+        f"переподключить — {admin_key.MINIAPP_URL} → «🔑» → «Подключить»; "
+        "полностью отозвать доступ — VK: Настройки → Приложения"
+    )
+    if not settings.VK_MINIAPP_ID:
+        status.where = "Панель → Ключи и доступы → Переподключить"
     error = await get_setting(group_id, admin_key.ERROR_KEY, "")
     if error:
         status.state, status.detail = "fail", f"не работает: {error}"
@@ -174,6 +182,8 @@ async def _check_admin_key(group_id: int) -> KeyStatus:
             status.detail = f"не работает: {error}"
         elif await admin_key.self_refreshing(group_id):
             status.detail = "ключ истёк, а VK ID сейчас не продлил — обновите страницу позже"
+        elif not settings.VK_MINIAPP_ID:
+            status.detail = "Срок истёк. Подключите ключ в панели."
         else:
             status.detail = (f"срок истёк (VK выдаёт ключ из мини-приложения на сутки) — откройте "
                              f"мини-приложение {admin_key.MINIAPP_URL}, оно продлит ключ само")
@@ -186,6 +196,9 @@ async def _check_admin_key(group_id: int) -> KeyStatus:
         return status
     uid = await get_setting(group_id, admin_key.USER_ID_KEY, "")
     status.state, status.detail = "ok", f"подключён: {name} (vk.com/id{uid})"
+    missing = admin_key.missing_rights(await get_setting(group_id, "admin_key_scope"))
+    if missing:
+        status.detail += ". Не выданы права — " + ", ".join(missing)
     return status
 
 

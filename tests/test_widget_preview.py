@@ -39,7 +39,9 @@ def _client():
 async def _preview():
     token = create_miniapp_token(ADMIN, GID)
     async with _client() as c:
-        data = (await c.get(f"/miniapp/group/{GID}/widget/code?token={token}")).json()
+        data = (
+            await c.get(f"/miniapp/group/{GID}/widget/code", headers={"Authorization": "Bearer " + token})
+        ).json()
     return data["type"], json.loads(data["code"][len("return "):-1])
 
 
@@ -67,7 +69,7 @@ async def test_install_button_takes_widget_type_from_server(db):
     await create_group(GID, "WOW", encrypt_token("group-token"), ADMIN)
     token = create_miniapp_token(ADMIN, GID)
     async with _client() as c:
-        html = (await c.get(f"/miniapp/group/{GID}?token={token}")).text
+        html = (await c.get(f"/miniapp/group/{GID}", headers={"Authorization": "Bearer " + token})).text
 
     assert "type: data.type" in html
     assert "type: 'table'" not in html

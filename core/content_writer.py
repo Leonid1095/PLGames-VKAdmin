@@ -98,7 +98,7 @@ async def write_from_url(
     instruction: str = "",
 ) -> str:
     """Fetch URL content, then write a post based on it."""
-    logger.info(f"[WRITER] Fetching: {url}")
+    logger.info("[WRITER] Fetching source")
     content = await read_url(url)
     if content.startswith("Ошибка"):
         return f"Не удалось загрузить: {content}"

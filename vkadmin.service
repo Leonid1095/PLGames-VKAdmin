@@ -5,8 +5,9 @@ After=network.target
 [Service]
 Type=simple
 User=plg
+UMask=0077
 WorkingDirectory=/home/plg/PLGames-VKAdmin
-ExecStart=/home/plg/PLGames-VKAdmin/venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000
+ExecStart=/home/plg/PLGames-VKAdmin/venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000 --no-access-log
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1

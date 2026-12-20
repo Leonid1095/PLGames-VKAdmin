@@ -57,7 +57,9 @@ async def _setup_callback_api(token: str, gid: int, secret_key: str) -> bool:
             "https://api.vk.com/method/groups.getCallbackServers",
             params={"group_id": gid, **common},
         )
-        items = servers_resp.json().get("response", {}).get("items", [])
+        items = servers_resp.json().get("response", {}).get("items")
+        if _vk_error(servers_resp) or not isinstance(items, list):
+            return False
         server_id = next((s["id"] for s in items if s.get("url") == callback_url), None)
 
         if server_id:
@@ -93,17 +95,43 @@ async def _setup_callback_api(token: str, gid: int, secret_key: str) -> bool:
         settings_resp = await client.get(
             "https://api.vk.com/method/groups.setCallbackSettings",
             params={
-                "group_id": gid, "server_id": server_id,
-                "message_new": 1, "message_reply": 1, "wall_reply_new": 1,
-                "group_join": 1, "group_leave": 1,
-                "like_add": 1, "wall_repost": 1, **common,
+                "group_id": gid,
+                "server_id": server_id,
+                "message_new": 1,
+                "message_reply": 1,
+                "wall_reply_new": 1,
+                "wall_reply_edit": 1,
+                "group_join": 1,
+                "group_leave": 1,
+                "like_add": 1,
+                "wall_repost": 1,
+                **common,
             },
         )
         if err := _vk_error(settings_resp):
             logger.error(f"Callback API: setCallbackSettings failed for group {gid}: {err}")
             return False
+        if not settings_resp.json().get("response"):
+            return False
         logger.info(f"Callback API configured for group {gid} (server_id={server_id})")
         return True
+
+
+async def configure_callback(token, gid, secret_key):
+    from database.engine import async_session
+    from database.models import Group
+    from sqlalchemy import update
+
+    try:
+        ok = await _setup_callback_api(token, gid, secret_key)
+    except Exception as exc:
+        logger.error("Callback setup failed for group %s (%s)", gid, type(exc).__name__)
+        ok = False
+    async with async_session.begin() as s:
+        await s.execute(
+            update(Group).where(Group.group_id == gid).values(callback_state="configured" if ok else "failed")
+        )
+    return ok
 
 
 async def _resolve_group_id(raw: str) -> int | None:
@@ -340,15 +368,6 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
     Step 2: VK redirects back with an authorization code.
     Exchange it for a group access token.
     """
-    # Log param keys for debugging, but never the values — they can carry the
-    # authorization code or access token (secret-in-logs leak).
-    _sensitive = {"code", "access_token", "token", "secret"}
-    _safe = {
-        k: ("<redacted>" if k in _sensitive else v)
-        for k, v in request.query_params.items()
-    }
-    logger.info(f"OAuth callback params: {_safe}")
-
     if error:
         from html import escape
         return HTMLResponse(
@@ -412,7 +431,7 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
 
     # Verify OAuth state parameter
     cookie_state = request.cookies.get("vkadmin_oauth_state", "")
-    if not cookie_state or not secrets.compare_digest(cookie_state, state):
+    if not cookie_state or not secrets.compare_digest(cookie_state.encode(), state.encode()):
         logger.warning("OAuth state mismatch — possible CSRF")
         return HTMLResponse(
             "<h2>Ошибка безопасности</h2><p>Несоответствие state-параметра. Попробуйте ещё раз.</p>",
@@ -423,7 +442,7 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
     data = await _exchange_code(code)
 
     if "error" in data:
-        logger.error(f"OAuth error: {data}")
+        logger.error("VK OAuth exchange failed")
         return HTMLResponse(
             f"<h2>Ошибка авторизации</h2><p>{data.get('error_description', data.get('error'))}</p>",
             status_code=400,
@@ -462,8 +481,10 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
                     group_name = groups_list[0].get("name", group_name)
                 elif isinstance(groups_list, dict):
                     group_name = groups_list.get("name", group_name)
-            except Exception as e:
-                logger.warning(f"Failed to get group name for {gid}: {e}")
+            except Exception:
+                token_error = "Не удалось проверить группу"
+            if not token_error and not groups_list:
+                token_error = "VK не вернул данные группы"
 
             if token_error:
                 logger.error(f"Token for group {gid} is unusable: {token_error}")
@@ -514,10 +535,7 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
 
             # Callback API — ДО медленной настройки ИИ: события начинают
             # доходить сразу, а не через минуту LLM-анализа (idempotent).
-            try:
-                await _setup_callback_api(token, gid, secret_key)
-            except Exception as e:
-                logger.error(f"Failed to setup Callback API for {gid}: {e!r}")
+            callback_ok = await configure_callback(token, gid, secret_key)
 
             # Auto-setup AI personality for this group
             try:
@@ -526,7 +544,10 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
             except Exception as e:
                 logger.warning(f"AI setup failed for group {gid}, will use defaults: {e}")
 
-            groups_connected.append(f"{group_name} (ID: {gid})")
+            groups_connected.append(
+                f"{group_name} (ID: {gid}) — "
+                + ("Callback настроен" if callback_ok else "Ошибка Callback. Переподключите группу")
+            )
 
     if not groups_connected:
         from html import escape as html_escape
@@ -547,7 +568,11 @@ async def oauth_callback(request: Request, code: str = "", error: str = "", erro
 
     from html import escape as html_escape
     groups_html = "".join(f"<li>{html_escape(g)}</li>" for g in groups_connected)
-    return _success_html(groups_html)
+    response = _success_html(groups_html)
+    if "Ошибка Callback" in groups_html:
+        response.status_code = 502
+    response.delete_cookie("vkadmin_oauth_state")
+    return response
 
 
 def _success_html(groups_html: str) -> HTMLResponse:
@@ -561,10 +586,10 @@ def _success_html(groups_html: str) -> HTMLResponse:
         a {{ color: #1976d2; }}
     </style></head>
     <body>
-        <h2 class="success">Бот успешно подключен!</h2>
+        <h2 class="success">Результат подключения</h2>
         <p>Подключённые группы:</p>
         <ul>{groups_html}</ul>
-        <p>Бот уже работает. Напишите в сообщения группы, чтобы проверить.</p>
+        <p>Проверьте статус Callback и отправьте тестовое сообщение группе.</p>
         <p><a href="{settings.BASE_URL}/dashboard">Перейти в панель управления</a></p>
     </body></html>
     """)
@@ -589,7 +614,7 @@ async def oauth_token_callback(request: Request):
     # Личный ключ сюда не принимаем: VK ID отдаёт код в адресе (см. oauth_callback).
     state = params.get("state", "")
     cookie_state = request.cookies.get("vkadmin_oauth_state", "")
-    if not cookie_state or not secrets.compare_digest(cookie_state, state):
+    if not cookie_state or not secrets.compare_digest(cookie_state.encode(), state.encode()):
         logger.warning("Token callback without matching OAuth state — possible CSRF")
         return HTMLResponse(
             "<h2>Ошибка безопасности</h2><p>Несоответствие state-параметра. "
@@ -621,8 +646,10 @@ async def oauth_token_callback(request: Request):
                 groups_list = info_data.get("response", {}).get("groups", info_data.get("response", []))
                 if isinstance(groups_list, list) and groups_list:
                     group_name = groups_list[0].get("name", group_name)
-            except Exception as e:
-                logger.warning(f"Failed to get group name for {gid}: {e}")
+            except Exception:
+                token_error = "Не удалось проверить группу"
+            if not token_error and not groups_list:
+                token_error = "VK не вернул данные группы"
 
             if token_error:
                 logger.error(f"Token for group {gid} is unusable: {token_error}")
@@ -654,10 +681,7 @@ async def oauth_token_callback(request: Request):
             await seed_default_settings(gid)
 
             # Setup Callback API first (idempotent), then the slow AI setup
-            try:
-                await _setup_callback_api(token, gid, secret_key)
-            except Exception as e:
-                logger.error(f"Failed to setup Callback API for {gid}: {e!r}")
+            callback_ok = await configure_callback(token, gid, secret_key)
 
             # Auto-setup AI personality
             try:
@@ -666,7 +690,10 @@ async def oauth_token_callback(request: Request):
             except Exception as e:
                 logger.warning(f"AI setup failed for group {gid}: {e}")
 
-            groups_connected.append(f"{group_name} (ID: {gid})")
+            groups_connected.append(
+                f"{group_name} (ID: {gid}) — "
+                + ("Callback настроен" if callback_ok else "Ошибка Callback. Переподключите группу")
+            )
 
     if not groups_connected:
         return HTMLResponse(
@@ -677,4 +704,8 @@ async def oauth_token_callback(request: Request):
 
     from html import escape as html_escape
     groups_html = "".join(f"<li>{html_escape(g)}</li>" for g in groups_connected)
-    return _success_html(groups_html)
+    response = _success_html(groups_html)
+    if "Ошибка Callback" in groups_html:
+        response.status_code = 502
+    response.delete_cookie("vkadmin_oauth_state")
+    return response

@@ -15,7 +15,14 @@ logger = logging.getLogger(__name__)
 async def is_onboarding_needed(group_id: int) -> bool:
     """Check if this group hasn't been onboarded yet."""
     from database.service import get_setting
-    return (await get_setting(group_id, "onboarding_complete", "false")) != "true"
+
+    if await get_setting(group_id, "onboarding_complete") == "true":
+        return False
+    if await get_setting(group_id, "_onboarding_step", "0") != "0":
+        return True
+    return not (
+        await get_setting(group_id, "group_description") or await get_setting(group_id, "ai_group_description")
+    )
 
 
 async def run_onboarding(ctx: GroupContext, user_id: int, text: str) -> str | None:
@@ -33,14 +40,14 @@ async def run_onboarding(ctx: GroupContext, user_id: int, text: str) -> str | No
         group_info = ""
         try:
             groups = await ctx.api.groups.get_by_id(group_id=ctx.group_id, fields=["description", "members_count"])
-            if groups:
-                g = groups[0]
+            if groups and groups.groups:
+                g = groups.groups[0]
                 group_info = f" Я вижу, что группа называется «{g.name}»"
                 if hasattr(g, 'description') and g.description:
                     group_info += f" и в описании написано: «{g.description}»"
                 group_info += "."
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Onboarding lookup failed (%s)", type(exc).__name__)
 
         await set_setting(ctx.group_id, "_onboarding_step", "1")
         return (

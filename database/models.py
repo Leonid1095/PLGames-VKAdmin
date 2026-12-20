@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 Base = declarative_base()
 
-_now = lambda: datetime.now(timezone.utc)
+def _now():
+    return datetime.now(timezone.utc)
 
 
 class Group(Base):
@@ -16,6 +17,7 @@ class Group(Base):
     group_name = Column(String, default="")
     access_token = Column(Text, nullable=False)  # encrypted
     admin_vk_id = Column(BigInteger, nullable=False)
+    callback_state = Column(String, default="unknown")
     confirmation_code = Column(String, default="")
     secret_key = Column(String, default="")
     is_active = Column(Boolean, default=True, nullable=False)
@@ -91,6 +93,8 @@ class SuggestedPost(Base):
     created_at = Column(DateTime, default=_now, nullable=False)
     reviewed_at = Column(DateTime, nullable=True)
     reviewed_by = Column(BigInteger, nullable=True)
+    vk_post_id = Column(BigInteger)
+    claimed_at = Column(DateTime)
     reject_reason = Column(String, nullable=True)
 
 
@@ -105,6 +109,8 @@ class ContentSource(Base):
     source_url = Column(String, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     last_fetched_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime)
+    last_result = Column(String)
     filter_keywords = Column(Text, default="")  # comma-separated
 
 
@@ -122,6 +128,9 @@ class ScheduledPost(Base):
     source = Column(String, default="manual")  # manual / ai / parsed / suggested
     published_at = Column(DateTime, nullable=True)
     vk_post_id = Column(BigInteger, nullable=True)
+    claimed_at = Column(DateTime)
+    claim_id = Column(String)
+    content_hash = Column(String)
     attempts = Column(Integer, default=0, nullable=False)  # publish retry counter (B6 idempotency)
 
 
@@ -155,6 +164,7 @@ class Newsletter(Base):
     text = Column(Text, nullable=False)
     created_at = Column(DateTime, default=_now, nullable=False)
     status = Column(String, default="sending", nullable=False)  # sending / sent / failed
+    offset = Column(Integer, default=0)
     total_recipients = Column(Integer, default=0)
     sent_count = Column(Integer, default=0)
     created_by = Column(BigInteger, nullable=False)
@@ -177,6 +187,7 @@ class ContentTask(Base):
     schedule_cron = Column(String, nullable=False)  # cron expression: "0 18 * * 5" = Friday 18:00
     length = Column(String, default="auto")  # short / medium / long / auto
     is_active = Column(Boolean, default=True, nullable=False)
+    last_attempt_at = Column(DateTime)
     last_run_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_now, nullable=False)
 
@@ -196,6 +207,8 @@ class Escalation(Base):
     reason = Column(String, default="")
     urgency = Column(String, default="normal")  # normal / high
     created_at = Column(DateTime, default=_now, nullable=False)
+    notified = Column(Boolean, default=False)
+    peer_id = Column(BigInteger)
     resolved = Column(Boolean, default=False, nullable=False)
 
 
@@ -209,3 +222,43 @@ class BanRecord(Base):
     reason = Column(String, default="")
     banned_at = Column(DateTime, default=_now, nullable=False)
     unbanned_at = Column(DateTime, nullable=True)
+
+
+class Operation(Base):
+    """Durable idempotency receipts. Never retry an ambiguous external write."""
+
+    __tablename__ = "operations"
+    key = Column(String, primary_key=True)
+    group_id = Column(BigInteger, nullable=False, index=True)
+    fingerprint = Column(String, nullable=False)
+    result = Column(Text)
+    created_at = Column(DateTime, default=_now)
+
+
+class CallbackEvent(Base):
+    __tablename__ = "callback_events"
+    id = Column(Integer, primary_key=True)
+    group_id = Column(BigInteger, nullable=False)
+    event_key = Column(String, unique=True, nullable=False)
+    payload = Column(Text, nullable=False)
+    status = Column(String, default="queued", index=True)
+    created_at = Column(DateTime, default=_now)
+    updated_at = Column(DateTime, default=_now)
+
+
+class Delivery(Base):
+    __tablename__ = "deliveries"
+    newsletter_id = Column(Integer, primary_key=True)
+    recipient = Column(BigInteger, primary_key=True)
+    status = Column(String, default="pending")
+    attempts = Column(Integer, default=0)
+
+
+class MCPCredential(Base):
+    """Opaque MCP OAuth credentials, stored encrypted and indexed by digest."""
+    __tablename__ = "mcp_credentials"
+
+    digest = Column(String(64), primary_key=True)
+    pair = Column(String(64), index=True)
+    expires = Column(BigInteger, nullable=False, index=True)
+    payload = Column(Text, nullable=False)

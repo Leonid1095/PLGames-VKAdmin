@@ -36,12 +36,13 @@ async def test_phone_side_install_error_reaches_log_and_keys_card(db, caplog):
     with caplog.at_level(logging.INFO):
         async with _client() as c:
             r = await c.post(
-                f"/miniapp/group/{GID}/widget/client-log?token={token}",
+                f"/miniapp/group/{GID}/widget/client-log",
+                headers={"Authorization": "Bearer " + token},
                 data={"step": "token", "error": BRIDGE_ERROR},
             )
 
     assert r.status_code == 200
-    assert "Unknown error" in caplog.text
+    assert "Unknown error" not in caplog.text
     assert "step=token" in caplog.text
 
     statuses = {s.key: s for s in await key_status.check_group_keys(GID)}
@@ -56,7 +57,8 @@ async def test_install_start_logs_where_page_is_open(db, caplog):
     with caplog.at_level(logging.INFO):
         async with _client() as c:
             await c.post(
-                f"/miniapp/group/{GID}/widget/client-log?token={token}",
+                f"/miniapp/group/{GID}/widget/client-log",
+                headers={"Authorization": "Bearer " + token},
                 data={"step": "start", "env": '{"embedded":false,"ua":"Mozilla/5.0"}'},
             )
 
@@ -68,7 +70,7 @@ async def test_install_button_does_not_hang_forever(db):
     token = create_miniapp_token(ADMIN, GID)
 
     async with _client() as c:
-        html = (await c.get(f"/miniapp/group/{GID}?token={token}")).text
+        html = (await c.get(f"/miniapp/group/{GID}", headers={"Authorization": "Bearer " + token})).text
 
     assert "isEmbedded()" in html
     assert "VK не ответил" in html
@@ -86,8 +88,11 @@ async def test_successful_install_clears_old_error(db):
     token = create_miniapp_token(ADMIN, GID)
 
     async with _client() as c:
-        await c.post(f"/miniapp/group/{GID}/widget/client-log?token={token}",
-                     data={"step": "done"})
+        await c.post(
+            f"/miniapp/group/{GID}/widget/client-log",
+            headers={"Authorization": "Bearer " + token},
+            data={"step": "done"},
+        )
 
     assert await get_setting(GID, "widget_install_error") == ""
 
@@ -97,8 +102,11 @@ async def test_install_log_only_from_group_admin(db):
     stranger = create_miniapp_token(111, GID)
 
     async with _client() as c:
-        r = await c.post(f"/miniapp/group/{GID}/widget/client-log?token={stranger}",
-                         data={"step": "token", "error": "x"})
+        r = await c.post(
+            f"/miniapp/group/{GID}/widget/client-log",
+            headers={"Authorization": "Bearer " + stranger},
+            data={"step": "token", "error": "x"},
+        )
 
     assert r.status_code == 403
     assert await get_setting(GID, "widget_install_error") == ""
@@ -109,7 +117,7 @@ async def test_install_button_reports_each_step(db):
     token = create_miniapp_token(ADMIN, GID)
 
     async with _client() as c:
-        html = (await c.get(f"/miniapp/group/{GID}?token={token}")).text
+        html = (await c.get(f"/miniapp/group/{GID}", headers={"Authorization": "Bearer " + token})).text
 
     assert "'/miniapp/group/' + groupId + '/widget/client-log" in html
     assert f"installWidget({GID}," in html

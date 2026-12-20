@@ -27,7 +27,7 @@ def _client():
 async def _entry():
     token = create_miniapp_token(ADMIN, 0)  # запуск не из сообщества
     async with _client() as c:
-        return await c.get(f"/miniapp?token={token}")
+        return await c.get("/miniapp", headers={"Authorization": "Bearer " + token})
 
 
 async def test_start_page_has_install_button_for_each_admin_group(db):
@@ -56,7 +56,7 @@ async def test_settings_page_uses_the_same_install_script(db):
     await create_group(GID, "WOW", encrypt_token("t"), ADMIN)
     token = create_miniapp_token(ADMIN, GID)
     async with _client() as c:
-        html = (await c.get(f"/miniapp/group/{GID}?token={token}")).text
+        html = (await c.get(f"/miniapp/group/{GID}", headers={"Authorization": "Bearer " + token})).text
 
     assert f"installWidget({GID}," in html
     assert html.count("function installWidget(") == 1

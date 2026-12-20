@@ -18,5 +18,6 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=8000,
         reload=False,
+        access_log=False,
         log_level="info",
     )

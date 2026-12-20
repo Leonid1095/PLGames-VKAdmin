@@ -17,6 +17,22 @@ os.environ["JWT_SECRET"] = "test-jwt-secret-not-default"
 os.environ["DASHBOARD_PASSWORD"] = "test-password"
 os.environ["VK_APP_SERVICE_KEY"] = "svc-test-key"
 os.environ["OPENROUTER_API_KEY"] = "test"
+os.environ.update(
+    VK_MINIAPP_ID="123456",
+    VK_TOKEN="",
+    GITHUB_TOKEN="",
+    TELEGRAM_BOT_TOKEN="",
+    PEXELS_API_KEY="",
+    API_CLIENTS="{}",
+    API_KEY="",
+    API_GROUP_IDS="",
+    MCP_CLIENTS="{}",
+    MCP_LOCAL_GRANT="",
+    MCP_ISSUER="",
+    SCHEDULER_ENABLED="false",
+    OPENROUTER_BASE_URL="http://127.0.0.1:1",
+    BASE_URL="https://test.invalid",
+)
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402
@@ -34,9 +50,12 @@ def _no_vk_network(monkeypatch):
     from core import admin_key, key_status, vk_read, widgets
 
     def offline(request):
-        return httpx.Response(200, json={
-            "error": {"error_code": 0, "error_msg": "VK недоступен в тестах"},
-        })
+        return httpx.Response(
+            200,
+            json={
+                "error": {"error_code": 0, "error_msg": "VK недоступен в тестах"},
+            },
+        )
 
     factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(offline))  # noqa: E731
     for module in (admin_key, key_status, vk_read, widgets):

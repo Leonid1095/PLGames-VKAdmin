@@ -48,7 +48,9 @@ async def test_failed_publish_can_be_retried(db, monkeypatch):
     sug = await create_suggested_post(GID, 555, "Текст")
 
     async def broken(**kw):
-        raise RuntimeError("VK down")
+        rejection = RuntimeError("VK rejected")
+        rejection.code = 15
+        raise rejection
 
     await agent._exec_review_suggestion(_ctx(broken), {"suggestion_id": sug.id, "action": "accept"})
 
@@ -75,7 +77,7 @@ async def test_miniapp_second_approve_does_not_repost(db, monkeypatch):
     async def no_tg(*a, **kw):
         return False
 
-    monkeypatch.setattr("vkbottle.API", FakeAPI)
+    monkeypatch.setattr("web.vk_callback.API", FakeAPI)
     monkeypatch.setattr("core.telegram.send_to_telegram", no_tg)
     app = FastAPI()
     app.include_router(mini.router)
@@ -83,7 +85,8 @@ async def test_miniapp_second_approve_does_not_repost(db, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         for _ in range(2):
             await c.post(
-                f"/miniapp/admin/api/review-suggestion?token={token}&gid={GID}",
+                f"/miniapp/admin/api/review-suggestion?gid={GID}",
+                headers={"Authorization": "Bearer " + token},
                 json={"suggestion_id": sug.id, "action": "approve"},
             )
 
